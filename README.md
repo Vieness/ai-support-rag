@@ -15,9 +15,11 @@
 | Appsmith (інтерфейс оператора) | `appsmith/appsmith-ce:v2.6.0` | http://localhost:8080 |
 | Бекапи (pg_dump щодоби) | `pgvector/pgvector:0.8.7-pg17` | `./backups` |
 | Cloudflare tunnel (опційно) | `cloudflare/cloudflared:2026.10.7` | профіль `tunnel` |
+| Ollama (поза Docker, на Windows з GPU) | — | `host.docker.internal:11434` з контейнерів |
 
-Модель: Claude Haiku 5.5 (крок відповіді може перейти на Sonnet 5.5 за результатами тестів).
-Ембединги: Voyage AI.
+Модель: Groq (безкоштовний тариф) — відповіді, класифікація, перевірка.
+Ембединги: `bge-m3` через Ollama (1024 виміри, багатомовна, працює на GPU).
+Запасна модель: локальна через Ollama, якщо ліміт Groq вичерпано.
 
 ## Запуск
 
@@ -66,13 +68,19 @@ appsmith/                 експорт застосунку оператора
 scripts/                  секрети, бекапи
 ```
 
-## Нотатки щодо Claude у n8n
+## AI-моделі
 
-Вузол `Anthropic Chat Model` (n8n 2.46.7) завантажує список моделей з API, підтримує
-`thinkingMode: adaptive` + `effort` і кешування промптів. Використовувати лише режим `adaptive`
-без `temperature`/`top_p`: нові моделі відхиляють параметри семплінгу та `budget_tokens`.
-Кроки, де потрібен точний облік токенів (включно з кешем) і строга JSON-схема, викликають
-Messages API через вузол HTTP Request.
+- **Groq**: ключ створюється на console.groq.com → API Keys і зберігається лише як credential у n8n.
+  Безкоштовний тариф має денні ліміти запитів і токенів.
+- **Ollama**: встановлюється на Windows (ollama.com), лишається прив'язаним до `127.0.0.1`;
+  Docker Desktop прокидає `host.docker.internal` на loopback хоста, тож відкривати порт у мережу не треба.
+
+```bash
+ollama pull bge-m3
+```
+
+- Модель і провайдер кожного кроку зберігаються в таблиці `settings`, тож їх можна змінити без коду
+  (наприклад, підключити Claude API пізніше).
 
 ## Безпека
 
