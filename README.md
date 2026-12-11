@@ -90,7 +90,9 @@ n8n/workflows/            експорт воркфлоу (JSON, у Git)
 kb/                       документи бази знань
 evals/                    тестовий набір і прогони
 appsmith/                 експорт застосунку оператора
-scripts/                  секрети, бекапи
+scripts/                  секрети, бекапи, БД
+scripts/movies/           навчальний RAG по фільмах (індексація, питання)
+data/                     завантажені датасети (не в Git)
 ```
 
 ## AI-моделі
@@ -106,6 +108,39 @@ ollama pull bge-m3
 
 - Модель і провайдер кожного кроку зберігаються в таблиці `settings`, тож їх можна змінити без коду
   (наприклад, підключити Claude API пізніше).
+
+## Навчальний RAG: фільми
+
+Окрема пісочниця для вивчення RAG поза базою знань магазину. Знаходиться у схемі `movies`
+(міграція `005_movies.sql`). Дані: CMU Movie Summary Corpus, тобто ~42 тис. сюжетів фільмів з Вікіпедії
+(CC BY-SA, фільми до 2012 року).
+
+```bash
+# 1. дані (48 МБ) → data/movies/MovieSummaries (папка data/ не потрапляє в Git)
+curl -o data/movies/MovieSummaries.tar.gz http://www.cs.cmu.edu/~ark/personas/data/MovieSummaries.tar.gz
+tar -xzf data/movies/MovieSummaries.tar.gz -C data/movies
+
+node scripts/db.mjs migrate
+node scripts/movies/ingest.mjs load              # усі фільми і сюжети → movies.films
+node scripts/movies/ingest.mjs embed --limit 2000 # chunking + bge-m3 → movies.chunks (найкасовіші першими)
+node scripts/movies/ingest.mjs stats
+
+node scripts/movies/ask.mjs "фільм про корабель, що врізається в айсберг" --retrieve-only
+node scripts/movies/ask.mjs "heist movies with a twist ending" --year-from 1990 --show-prompt
+node scripts/movies/ask.mjs "how does Titanic end" --dry-run   # пошук + прогноз токенів, без виклику LLM
+```
+
+Економія токенів (міграція `006`): у промпт іде лише релевантне. Діє відсічка за косинусною відстанню
+(≤ 0.50 і не далі ніж на 0.08 від найкращого збігу), щонайбільше 3 шматки з одного фільму, бюджет контексту ~1500 токенів,
+спільні речення сусідніх шматків прибираються. Якщо нічого релевантного не знайдено, LLM не викликається зовсім.
+Типовий запит займає ~700–1600 вхідних токенів і до 350 вихідних.
+
+Пайплайн: сюжет → речення → шматки по ~180 слів з перекриттям в одне речення → до кожного шматка
+додається заголовок «Назва (рік) — жанри» → embedding `bge-m3`. Пошук `movies.search()` гібридний:
+векторний (HNSW, cosine) + повнотекстовий (`english`), результати зливаються через Reciprocal Rank Fusion,
+є фільтри за роком і жанром. `ask.mjs` шукає від імені ролі `support_agent` і відповідає через Groq з посиланнями на джерела.
+
+Скриптам на хості потрібен `GROQ_API_KEY` у `.env` (n8n і далі бере ключ зі своїх credentials).
 
 ## Безпека
 
