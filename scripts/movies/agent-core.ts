@@ -1,0 +1,216 @@
+// Movie agent: the LLM decides which tool to call and when to answer; this code runs the loop,
+// executes tools, limits steps and tracks tokens.
+//
+// Tools:
+//   search_movies  find films from a description (hybrid film-level search)
+//   get_film       look up a named film and read the parts of its plot related to a focus
+import { chat, estimateTokens, type ChatMessage, type ToolDefinition } from './lib/llm.ts';
+import { answerLanguage } from './lib/language.ts';
+import { buildContext, filmExcerpts, findFilms, searchMovies, type Hit } from './lib/search.ts';
+
+const MAX_TOOL_ROUNDS = 3;        // after this the model must answer with what it has
+const SEARCH_BUDGET = 1100;       // tokens of plot text per search_movies result
+const FILM_BUDGET = 900;          // tokens of plot text per get_film result
+const MAX_ANSWER_TOKENS = 1200;   // includes hidden reasoning tokens
+// The agent must judge whether excerpts really match; 'low' effort skimmed and guessed. Override: AGENT_REASONING_EFFORT.
+const REASONING_EFFORT = process.env.AGENT_REASONING_EFFORT ?? 'medium';
+const FINAL_NUDGE = 'Tool steps are used up. Answer now using ONLY the tool results above. '
+  + 'If none of those films matches the question, say that no such film was found in the database.';
+
+const TOOLS: ToolDefinition[] = [
+  {
+    type: 'function',
+    function: {
+      name: 'search_movies',
+      description: 'Search the movie plot database by meaning. Use it when the user describes a story, characters, '
+        + 'a setting or a theme and wants to find films. Returns the most relevant films with plot excerpts, '
+        + 'or nothing when no film is close enough.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Short plot description in English (translate if the user wrote in another language). Include the distinctive details.' },
+          year_from: { type: 'integer', description: 'Only films released in this year or later. Only when the user gives a date.' },
+          year_to: { type: 'integer', description: 'Only films released in this year or earlier. Only when the user gives a date.' },
+          genre: { type: 'string', description: 'Only films with this genre, e.g. "Comedy", "Science Fiction", "Animation". Only when the user asks for a genre.' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_film',
+      description: 'Look up a specific film by its title and read the parts of its plot about a focus '
+        + '(e.g. "ending", "main villain", "how they meet"). Use it when the user names a film, '
+        + 'or to check a film you suspect matches a description.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Film title as the user wrote it, in its original (usually English) form.' },
+          year: { type: 'integer', description: 'Release year, if the user gave it (to tell remakes apart).' },
+          focus: { type: 'string', description: 'What part of the plot is needed, in English. Omit to get the beginning.' },
+        },
+        required: ['title'],
+      },
+    },
+  },
+];
+
+function systemPrompt(language: string): string {
+  return `You answer questions about films using ONLY a movie plot database (Wikipedia plots; it has no films after 2012).
+Rules:
+- Always use a tool before answering. Never answer from your own memory, even for famous films.
+- A named film -> get_film.
+- A described story -> search_movies with a faithful English translation that keeps every distinctive detail
+  (e.g. "liquid metal", "balloons"). If you can guess which film it is, ALSO call get_film for the guess in the same
+  step, with focus = the described details. A guess counts only if the database text confirms those details.
+- Never add year or genre filters unless the user explicitly gave a year or a genre.
+- Before answering, check that the plot text really contains the key details of the question. A result that shares
+  only the general theme is not a match. If a result clearly matches, answer right away. If nothing matches, try one
+  rephrased search; at most ${MAX_TOOL_ROUNDS} tool steps.
+- If no film matches, say that no such film was found in the database. Don't guess.
+- Answer in ${language}, briefly. Write each film title exactly as in the results (in English) with its year,
+  plus one sentence on why it matches.`;
+}
+
+// ---------- tools ----------
+
+interface ToolOutcome { text: string; films: string[] }
+
+function formatHits(hits: Hit[], budget: number): ToolOutcome {
+  if (!hits.length) return { text: 'No films in the database match this closely enough.', films: [] };
+  const { films, text } = buildContext(hits, budget);
+  return { text, films: films.map((f) => f.title) };
+}
+
+type ToolArgs = Record<string, unknown>;
+const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
+const int = (v: unknown) => (typeof v === 'number' && Number.isInteger(v) ? v : typeof v === 'string' && /^\d{4}$/.test(v) ? Number(v) : undefined);
+
+async function runTool(name: string, args: ToolArgs): Promise<ToolOutcome> {
+  if (name === 'search_movies') {
+    const query = str(args.query);
+    if (!query) return { text: 'Error: query is required.', films: [] };
+    const hits = await searchMovies({ query, yearFrom: int(args.year_from), yearTo: int(args.year_to), genre: str(args.genre) });
+    return formatHits(hits, SEARCH_BUDGET);
+  }
+  if (name === 'get_film') {
+    const title = str(args.title);
+    if (!title) return { text: 'Error: title is required.', films: [] };
+    const matches = (await findFilms(title, int(args.year))).filter((m) => m.indexed);
+    if (!matches.length) return { text: `No film titled "${title}" in the database.`, films: [] };
+    const exact = matches.filter((m) => m.similarity >= 1);
+    // Several films share the title (remakes): let the model choose with a year.
+    if (exact.length > 1 && !int(args.year)) {
+      return {
+        text: `Several films are titled "${title}": ${exact.map((m) => `${m.title} (${m.release_year ?? 'n/a'})`).join(', ')}. `
+          + 'Call get_film again with the year, or use the most famous one if the user did not say.',
+        films: [],
+      };
+    }
+    const film = exact[0] ?? matches[0]!;
+    // A loose trigram match ("The Martian" -> "Martians Go Home") would mislead: list titles instead.
+    if (film.similarity < 0.6) {
+      return { text: `No film titled "${title}" in the database. Similar titles: ${matches.map((m) => `${m.title} (${m.release_year ?? 'n/a'})`).join(', ')}.`, films: [] };
+    }
+    const note = film.similarity < 1 ? `Closest title match for "${title}": ` : '';
+    const out = formatHits(await filmExcerpts(film.film_id, str(args.focus) ?? null), FILM_BUDGET);
+    return { text: `${note}${film.title} (${film.release_year ?? 'n/a'}), genres: ${film.genres.slice(0, 4).join(', ')}\n${out.text}`, films: out.films };
+  }
+  return { text: `Error: unknown tool ${name}.`, films: [] };
+}
+
+// ---------- loop ----------
+
+function finalMessages(question: string, history: ChatMessage[], language: string): ChatMessage[] {
+  const results = history
+    .filter((m) => m.role === 'tool')
+    .map((m, i) => `--- result ${i + 1} ---\n${m.content}`)
+    .join('\n\n');
+  return [
+    { role: 'system', content: systemPrompt(language) },
+    { role: 'user', content: `${question}\n\nDatabase results:\n${results}\n\n${FINAL_NUDGE}` },
+  ];
+}
+
+export interface AgentTrace {
+  answer: string;
+  steps: number;
+  toolCalls: { name: string; args: ToolArgs; ms: number; resultTokens: number; films: string[] }[];
+  usage: { input: number; output: number; reasoning: number };
+  /** Films from tool results that the answer mentions. */
+  citedFilms: string[];
+  history: ChatMessage[];
+}
+
+export interface AgentOptions {
+  /** Previous turns of the conversation (system message excluded). */
+  history?: ChatMessage[];
+  quiet?: boolean;
+  log?: (line: string) => void;
+}
+
+export async function runAgent(question: string, opts: AgentOptions = {}): Promise<AgentTrace> {
+  const log = opts.quiet ? () => {} : (opts.log ?? ((l: string) => console.log(l)));
+  const history: ChatMessage[] = [...(opts.history ?? []), { role: 'user', content: question }];
+  const trace: AgentTrace = { answer: '', steps: 0, toolCalls: [], usage: { input: 0, output: 0, reasoning: 0 }, citedFilms: [], history };
+  const seenFilms = new Set<string>();
+
+  for (let round = 0; ; round++) {
+    const mustAnswer = round >= MAX_TOOL_ROUNDS;
+    // Out of rounds: Groq rejects a reply that is a tool call (HTTP 400) even with tool_choice 'none', and the model
+    // keeps imitating the tool calls it sees. So the final step gets the tool results as plain text, no tool structure.
+    const messages: ChatMessage[] = mustAnswer
+      ? finalMessages(question, history, answerLanguage(question))
+      : [{ role: 'system', content: systemPrompt(answerLanguage(question)) }, ...history];
+    const opts = {
+      // First turn: a tool is required (no answers from memory).
+      ...(!mustAnswer && { tools: TOOLS, toolChoice: round === 0 ? 'required' as const : 'auto' as const }),
+      reasoningEffort: REASONING_EFFORT,
+      maxTokens: MAX_ANSWER_TOKENS,
+      onRetry: (s: number) => log(`  … rate limit, waiting ${s}s`),
+    };
+    let res;
+    try {
+      res = await chat(messages, opts);
+    } catch (e) {
+      // Final step only: the model sometimes still emits a tool call, which Groq rejects (tool_use_failed).
+      // Retry once with a plain-text demand; that has always been enough.
+      if (!mustAnswer || !/tool_use_failed/.test(String(e))) throw e;
+      log('  … model tried to call a tool on the final step, retrying');
+      res = await chat([...messages, { role: 'user', content: 'Reply with plain text only: no tool calls are possible now.' }], opts);
+    }
+    trace.steps++;
+    trace.usage.input += res.usage.prompt_tokens;
+    trace.usage.output += res.usage.completion_tokens;
+    trace.usage.reasoning += res.usage.completion_tokens_details?.reasoning_tokens ?? 0;
+    history.push(res.message);
+
+    const calls = res.message.tool_calls ?? [];
+    if (!calls.length) {
+      trace.answer = (res.message.content ?? '').trim();
+      break;
+    }
+    for (const call of calls) {
+      let args: ToolArgs = {};
+      try {
+        args = JSON.parse(call.function.arguments || '{}') as ToolArgs;
+      } catch {
+        args = {};
+      }
+      const t0 = performance.now();
+      const out = await runTool(call.function.name, args);
+      const ms = Math.round(performance.now() - t0);
+      out.films.forEach((f) => seenFilms.add(f));
+      const resultTokens = estimateTokens(out.text);
+      trace.toolCalls.push({ name: call.function.name, args, ms, resultTokens, films: out.films });
+      log(`  → ${call.function.name}(${JSON.stringify(args)})  ${ms} ms, ~${resultTokens} tokens: ${out.films.join(' | ') || 'nothing'}`);
+      history.push({ role: 'tool', tool_call_id: call.id, content: out.text });
+    }
+  }
+
+  const lower = trace.answer.toLowerCase();
+  trace.citedFilms = [...seenFilms].filter((t) => lower.includes(t.toLowerCase()));
+  return trace;
+}
