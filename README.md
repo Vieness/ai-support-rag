@@ -38,13 +38,38 @@ docker compose --profile tunnel up -d
 docker compose logs tunnel | grep trycloudflare.com
 ```
 
+## База даних
+
+```bash
+node scripts/db.mjs migrate        # застосувати нові міграції з db/migrations
+node scripts/db.mjs status         # що застосовано, що ні
+node scripts/db.mjs seed           # синтетичний магазин: 60 клієнтів, 30 товарів, 200 замовлень
+node scripts/test-db.mjs           # перевірка прав ролей, тригерів, ідемпотентності
+```
+
+`seed --reset` повністю перезаповнює демо-дані й **видаляє також тікети та переписку** (каскадно).
+Застосовані міграції не редагуються: зміна схеми = новий файл міграції.
+
+| Група | Таблиці |
+|---|---|
+| Клієнти | `customers`, `customer_identities` |
+| Магазин (синтетичний) | `products`, `orders`, `order_items` |
+| Звернення | `tickets`, `messages`, `drafts` |
+| База знань | `kb_documents`, `kb_chunks` (pgvector + full-text), `answer_examples`, `answer_cache` |
+| SLA | `sla_policies`, `sla_events` |
+| AI | `ai_runs`, `prompts`, `settings` |
+| Надійність | `processed_events`, `audit_log`, `error_log` |
+| Для інтерфейсу | `v_ticket_queue`, `v_daily_metrics` |
+
+Тригери: дедлайни SLA з пріоритету, `updated_at`, скидання кешу відповідей при зміні документа бази знань.
+
 ## Ролі бази даних
 
 | Роль | Призначення |
 |---|---|
 | `support_owner` | Міграції схеми |
 | `support_app` | Воркфлоу n8n (читання/запис) |
-| `support_agent` | Інструменти AI-агента (лише читання, обмежені таблиці) |
+| `support_agent` | Інструменти AI-агента: лише товари й база знань; замовлення — тільки через `agent_get_order` / `agent_list_customer_orders`, які повертають замовлення лише цього клієнта |
 | `support_ui` | Appsmith (лише читання; зміни йдуть через вебхуки n8n) |
 
 ## Бекапи
