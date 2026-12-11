@@ -6,3 +6,4 @@ node_modules/
 
 # downloaded datasets (re-download with the scripts)
 data/
+evals/movies/runs/

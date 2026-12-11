@@ -3,7 +3,7 @@
 // so order statuses always look plausible whenever the seed is loaded.
 
 // Small seeded PRNG (mulberry32) so every run produces the same data.
-function rng(seed) {
+function rng(seed: number): () => number {
   return () => {
     seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
@@ -12,20 +12,23 @@ function rng(seed) {
   };
 }
 const rand = rng(20261110);
-const pick = (arr) => arr[Math.floor(rand() * arr.length)];
-const int = (min, max) => min + Math.floor(rand() * (max - min + 1));
-const q = (v) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
+const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)] as T;
+const int = (min: number, max: number) => min + Math.floor(rand() * (max - min + 1));
+const q = (v: unknown) => (v === null || v === undefined ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`);
 
 const FIRST_M = ['Олександр', 'Андрій', 'Дмитро', 'Максим', 'Богдан', 'Тарас', 'Іван', 'Сергій', 'Віталій', 'Остап', 'Назар', 'Ярослав'];
 const FIRST_F = ['Олена', 'Марія', 'Ірина', 'Наталія', 'Оксана', 'Юлія', 'Катерина', "Мар'яна", 'Софія', 'Дарина', 'Анастасія', 'Христина'];
 // Surnames that have the same form for men and women
 const LAST = ['Коваленко', 'Бондаренко', 'Ткаченко', 'Шевчук', 'Мельник', 'Кравчук', 'Олійник', 'Поліщук', 'Савчук', 'Гнатюк', 'Лисенко', 'Руденко', 'Марченко', 'Козак', 'Петренко'];
 const CITIES = ['Київ', 'Львів', 'Харків', 'Одеса', 'Дніпро', 'Вінниця', 'Запоріжжя', 'Івано-Франківськ', 'Тернопіль', 'Полтава', 'Чернігів', 'Ужгород'];
-const TRANSLIT = { а: 'a', б: 'b', в: 'v', г: 'h', ґ: 'g', д: 'd', е: 'e', є: 'ie', ж: 'zh', з: 'z', и: 'y', і: 'i', ї: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ь: '', ю: 'iu', я: 'ia', "'": '' };
-const latin = (s) => s.toLowerCase().split('').map((ch) => TRANSLIT[ch] ?? ch).join('');
+const TRANSLIT: Record<string, string> = { а: 'a', б: 'b', в: 'v', г: 'h', ґ: 'g', д: 'd', е: 'e', є: 'ie', ж: 'zh', з: 'z', и: 'y', і: 'i', ї: 'i', й: 'i', к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ь: '', ю: 'iu', я: 'ia', "'": '' };
+const latin = (s: string) => s.toLowerCase().split('').map((ch) => TRANSLIT[ch] ?? ch).join('');
 
 // Fictional brands: Voltix, Nordiq, Aurel, Kvant, Sonaro
-const PRODUCTS = [
+type Product = [sku: string, name: string, category: string, price: number, warrantyMonths: number];
+interface Customer { id: string; name: string; email: string; phone: string; city: string; telegram: boolean }
+
+const PRODUCTS: Product[] = [
   ['PH-VLX-A15', 'Смартфон Voltix A15 128 ГБ', 'smartphones', 8999, 12],
   ['PH-VLX-A25', 'Смартфон Voltix A25 256 ГБ', 'smartphones', 12499, 12],
   ['PH-NRD-X1', 'Смартфон Nordiq X1 Pro 512 ГБ', 'smartphones', 27999, 24],
@@ -58,8 +61,8 @@ const PRODUCTS = [
   ['CM-KVT-WEB', 'Вебкамера Kvant HD 1080p', 'cameras', 1399, 6],
 ];
 
-export function buildSeedSql() {
-  const out = [];
+export function buildSeedSql(): string {
+  const out: string[] = [];
 
   // Products
   out.push('INSERT INTO products (sku, name, category, price, warranty_months) VALUES');
@@ -72,7 +75,7 @@ export function buildSeedSql() {
   ('operator2@example.com', 'Оператор Тарас (демо)', 'operator');`);
 
   // Customers + identities
-  const customers = [];
+  const customers: Customer[] = [];
   for (let i = 0; i < 60; i++) {
     const female = rand() < 0.5;
     const first = pick(female ? FIRST_F : FIRST_M);
@@ -87,19 +90,19 @@ export function buildSeedSql() {
 
   out.push('INSERT INTO customer_identities (customer_id, channel, external_id, username) VALUES');
   out.push(customers.map((c, i) => c.telegram
-    ? `  (${q(c.id)}, 'telegram', ${q(String(700000000 + i * 104729))}, ${q(latin(c.name.split(' ')[0]) + '_' + i)})`
+    ? `  (${q(c.id)}, 'telegram', ${q(String(700000000 + i * 104729))}, ${q(latin(c.name.split(' ')[0] ?? '') + '_' + i)})`
     : `  (${q(c.id)}, 'email', ${q(c.email)}, NULL)`).join(',\n') + ';');
 
   // Orders: status follows order age; a few cancellations and returns
-  const orderRows = [];
-  const itemRows = [];
+  const orderRows: string[] = [];
+  const itemRows: string[] = [];
   for (let n = 0; n < 200; n++) {
     const orderId = 10001 + n;
     const c = pick(customers);
     // 30 min .. 60 days, skewed towards recent orders so many are still in transit
     const ageMin = 30 + Math.floor(60 * 24 * 60 * rand() ** 2.2);
     const ageDays = ageMin / 1440;
-    let status;
+    let status: string;
     const roll = rand();
     if (roll < 0.05) status = 'cancelled';
     else if (ageDays > 10 && roll < 0.09) status = 'returned';
@@ -120,7 +123,7 @@ export function buildSeedSql() {
 
     // 1-3 distinct products; accessories are frequent add-ons
     const count = int(1, 3);
-    const chosen = new Map();
+    const chosen = new Map<string, { p: Product; qty: number }>();
     while (chosen.size < count) {
       const p = rand() < 0.35 ? pick(PRODUCTS.filter((x) => x[2] === 'accessories')) : pick(PRODUCTS);
       chosen.set(p[0], { p, qty: p[2] === 'accessories' ? int(1, 2) : 1 });

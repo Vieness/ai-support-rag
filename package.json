@@ -1,0 +1,32 @@
+{
+  "name": "ai-support-rag",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "AI support service on n8n + Postgres/pgvector, with a learning RAG agent over movie plots",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "secrets": "node scripts/gen-secrets.ts",
+    "db:migrate": "node scripts/db.ts migrate",
+    "db:status": "node scripts/db.ts status",
+    "db:seed": "node scripts/db.ts seed",
+    "db:test": "node scripts/test-db.ts",
+    "movies:load": "node scripts/movies/ingest.ts load",
+    "movies:embed": "node scripts/movies/ingest.ts embed",
+    "movies:stats": "node scripts/movies/ingest.ts stats",
+    "movies:ask": "node scripts/movies/ask.ts",
+    "movies:agent": "node scripts/movies/agent.ts",
+    "movies:eval": "node scripts/movies/eval.ts"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "typescript": "^7.0.2"
+  }
+}
