@@ -4,7 +4,8 @@
 // Tools:
 //   search_movies  find films from a description (hybrid film-level search)
 //   get_film       look up a named film and read the parts of its plot related to a focus
-import { chat, estimateTokens, type ChatMessage, type ToolDefinition } from './lib/llm.ts';
+import { createHash } from 'node:crypto';
+import { chat, config, estimateTokens, type ChatMessage, type ToolDefinition } from './lib/llm.ts';
 import { answerLanguage } from './lib/language.ts';
 import { buildContext, filmExcerpts, findFilms, searchMovies, type Hit } from './lib/search.ts';
 
@@ -56,6 +57,11 @@ const TOOLS: ToolDefinition[] = [
     },
   },
 ];
+
+/** Changes whenever the prompt, tools, model or limits change: cached answers of an older agent stop matching. */
+export const AGENT_VERSION = createHash('sha1')
+  .update(JSON.stringify([systemPrompt('L'), TOOLS, config.groqModel, REASONING_EFFORT, MAX_TOOL_ROUNDS, SEARCH_BUDGET, FILM_BUDGET]))
+  .digest('hex').slice(0, 12);
 
 function systemPrompt(language: string): string {
   return `You answer questions about films using ONLY a movie plot database (Wikipedia plots; it has no films after 2012).

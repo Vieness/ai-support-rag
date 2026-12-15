@@ -19,7 +19,12 @@
     "movies:stats": "node scripts/movies/ingest.ts stats",
     "movies:ask": "node scripts/movies/ask.ts",
     "movies:agent": "node scripts/movies/agent.ts",
-    "movies:eval": "node scripts/movies/eval.ts"
+    "movies:eval": "node scripts/movies/eval.ts",
+    "bot:test": "node --test --test-concurrency=1 scripts/movies/bot/bot.test.ts",
+    "bot:tunnel": "node scripts/movies/bot/tunnel.ts",
+    "bot:doctor": "node scripts/movies/bot/doctor.ts",
+    "bot:serve": "node scripts/movies/bot/server.ts",
+    "bot:n8n": "node scripts/movies/bot/n8n-setup.ts"
   },
   "dependencies": {
     "pg": "^8.23.1"

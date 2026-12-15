@@ -25,7 +25,10 @@ export function db(role: Role = 'support_owner'): pg.Pool {
       password: requireEnv(PASSWORD_VAR[role], 'Run: npm run secrets'),
       max: 4,
       application_name: 'support-scripts',
+      connectionTimeoutMillis: 5_000,
     });
+    // An idle connection dropped by a Postgres restart is an 'error' event; unhandled, it would end the process.
+    pool.on('error', (e) => console.error(`Postgres connection lost (${role}): ${e.message}`));
     pools.set(role, pool);
   }
   return pool;

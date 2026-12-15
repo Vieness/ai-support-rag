@@ -1,0 +1,334 @@
+// Bot rules against the real database, with the agent and embeddings replaced by fakes (no Groq tokens).
+// Test users have ids 990000000001+ and are deleted afterwards.  Run: npm run bot:test
+import { after, before, beforeEach, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const ADMIN = 990_000_000_001;
+const ALICE = 990_000_000_002;
+const BOB = 990_000_000_003;
+process.env.ADMIN_TELEGRAM_ID = String(ADMIN);
+process.env.BOT_DAILY_TOKENS = '150000';
+process.env.BOT_USER_DAILY_TOKENS = '30000';
+process.env.BOT_LOG_DIR = mkdtempSync(join(tmpdir(), 'bot-log-'));
+
+const { db, closeDb } = await import('../../lib/db.ts');
+const { RateLimitError } = await import('../lib/llm.ts');
+const { handleUpdate, answerJob } = await import('./handler.ts');
+const { classify } = await import('./problems.ts');
+const { recentProblems } = await import('./log.ts');
+const { createMonitor } = await import('./monitor.ts');
+const { answerToHtml, availableAt, duration } = await import('./texts.ts');
+type Deps = import('./handler.ts').Deps;
+type AgentResult = import('./handler.ts').AgentResult;
+
+const VERSION = `test-${process.pid}`;
+const owner = () => db('support_owner');
+
+// Fake embeddings: a fixed vector per "meaning", so paraphrases can be made identical or different on purpose.
+function vec(seed: number): number[] {
+  const v = Array.from({ length: 1024 }, (_, i) => Math.sin(seed * 1000 + i));
+  const n = Math.hypot(...v);
+  return v.map((x) => x / n);
+}
+const meaning: Record<string, number> = {};
+let agentCalls = 0;
+let agentImpl: (q: string) => Promise<AgentResult> = async (q) => ({
+  answer: `**Titanic** (1997) — answer to: ${q}`, usage: { input: 1500, output: 200 }, toolCalls: [{}], citedFilms: ['Titanic'],
+});
+const deps: Deps = {
+  runAgent: (q) => { agentCalls++; return agentImpl(q); },
+  embed: async (t) => vec(meaning[t] ?? t.length + 7),
+  agentVersion: VERSION,
+};
+
+let updateId = 1;
+const msg = (from: number, text: string, chatType = 'private') => ({
+  update_id: updateId++,
+  message: { message_id: updateId, chat: { id: from, type: chatType }, from: { id: from, first_name: `User${from % 1000}` }, text },
+});
+const press = (from: number, data: string) => ({
+  update_id: updateId++,
+  callback_query: { id: `cb${updateId}`, from: { id: from }, data, message: { message_id: 77, chat: { id: from, type: 'private' }, text: 'Нова заявка' } },
+});
+
+async function cleanup(): Promise<void> {
+  await owner().query('DELETE FROM movies.bot_users WHERE tg_id BETWEEN 990000000001 AND 990000000099');
+  await owner().query("DELETE FROM movies.answer_cache WHERE agent_version LIKE 'test-%'");
+  await owner().query("DELETE FROM movies.bot_state WHERE key = 'groq_blocked_until'");
+}
+/** Moves a user's history back in time, as if the questions were asked earlier. */
+const age = (tgId: number, interval: string) =>
+  owner().query(`UPDATE movies.bot_requests SET created_at = created_at - $2::interval WHERE tg_id = $1`, [tgId, interval]);
+
+/** Asks as an approved user; returns the reply text (running the agent when the question was accepted). */
+async function ask(tgId: number, q: string): Promise<{ text: string; viaAgent: boolean }> {
+  const r = await handleUpdate(msg(tgId, q), deps);
+  if (r.job) {
+    const a = await answerJob(r.job.id, deps);
+    return { text: a.actions.map((x) => ('text' in x ? x.text : '')).join('\n'), viaAgent: true };
+  }
+  return { text: r.actions.map((x) => ('text' in x ? x.text : '')).join('\n'), viaAgent: false };
+}
+
+before(cleanup);
+after(async () => { await cleanup(); await closeDb(); rmSync(process.env.BOT_LOG_DIR!, { recursive: true }); });
+
+describe('access', () => {
+  test('ignores groups and bots, private chats only', async () => {
+    assert.deepEqual((await handleUpdate(msg(ALICE, 'hi', 'group'), deps)).actions, []);
+    const fromBot = msg(ALICE, 'hi');
+    (fromBot.message.from as { is_bot?: boolean }).is_bot = true;
+    assert.deepEqual((await handleUpdate(fromBot, deps)).actions, []);
+  });
+
+  test('new user -> request to admin; reminded once; then silence; never reaches the agent', async () => {
+    const first = await handleUpdate(msg(ALICE, '/start'), deps);
+    assert.equal(first.actions.length, 2);
+    assert.match((first.actions[0] as { text: string }).text, /заявку надіслано/);
+    const approval = first.actions[1]!;
+    assert.equal(approval.kind, 'approval');
+    assert.equal((approval as { chat_id: number }).chat_id, ADMIN);
+    assert.equal((approval as { approve_data: string }).approve_data, `approve:${ALICE}`);
+
+    const second = await handleUpdate(msg(ALICE, 'фільм про корабель'), deps);
+    assert.match((second.actions[0] as { text: string }).text, /на розгляді/);
+    const third = await handleUpdate(msg(ALICE, 'фільм про корабель'), deps);
+    assert.deepEqual(third.actions, []);
+    assert.equal(agentCalls, 0);
+  });
+
+  test('only the admin can approve', async () => {
+    const r = await handleUpdate(press(BOB, `approve:${ALICE}`), deps);
+    assert.equal(r.actions[0]!.kind, 'answer_callback');
+    assert.match((r.actions[0] as { text: string }).text, /лише адміну/);
+  });
+
+  test('admin approves: callback answered, request edited, user notified', async () => {
+    const r = await handleUpdate(press(ADMIN, `approve:${ALICE}`), deps);
+    assert.deepEqual(r.actions.map((a) => a.kind), ['answer_callback', 'edit', 'text']);
+    assert.equal((r.actions[2] as { chat_id: number }).chat_id, ALICE);
+    assert.match((r.actions[2] as { text: string }).text, /Доступ відкрито/);
+  });
+});
+
+describe('questions, limits, cache', () => {
+  beforeEach(async () => {
+    await owner().query('DELETE FROM movies.bot_requests WHERE tg_id = $1', [ALICE]);
+    await owner().query('UPDATE movies.bot_users SET busy_since = NULL WHERE tg_id = $1', [ALICE]);
+    await owner().query("DELETE FROM movies.answer_cache WHERE agent_version LIKE 'test-%'");
+    await owner().query("DELETE FROM movies.bot_state WHERE key = 'groq_blocked_until'");
+    agentCalls = 0;
+  });
+
+  test('a question goes through the agent, is logged with tokens and cached', async () => {
+    const r = await ask(ALICE, 'кохання на кораблі, що тоне');
+    assert.ok(r.viaAgent);
+    assert.match(r.text, /<b>Titanic<\/b> \(1997\)/);
+    const { rows: [log] } = await owner().query('SELECT outcome, tokens_in, tokens_out FROM movies.bot_requests WHERE tg_id = $1', [ALICE]);
+    assert.deepEqual(log, { outcome: 'answered', tokens_in: 1500, tokens_out: 200 });
+    const { rows: [n] } = await owner().query('SELECT count(*)::int n FROM movies.answer_cache WHERE agent_version = $1', [VERSION]);
+    assert.equal(n.n, 1);
+  });
+
+  test('too soon after the previous question: says when; then stays silent while flooding', async () => {
+    await ask(ALICE, 'перше питання');
+    const soon = await ask(ALICE, 'друге питання');
+    assert.ok(!soon.viaAgent);
+    assert.match(soon.text, /Наступне питання можна поставити о \d{2}:\d{2} \(через \d+ с\)/);
+    const flood = await handleUpdate(msg(ALICE, 'третє питання'), deps);
+    assert.deepEqual(flood.actions, []);
+    assert.equal(agentCalls, 1);
+  });
+
+  test('repeated question (other case and punctuation) is answered from the cache: no agent, no tokens', async () => {
+    await ask(ALICE, 'Чим закінчується Titanic?');
+    await age(ALICE, '1 minute');
+    const again = await ask(ALICE, 'чим   закінчується titanic');
+    assert.ok(!again.viaAgent);
+    assert.match(again.text, /Titanic/);
+    assert.equal(agentCalls, 1);
+    const { rows } = await owner().query('SELECT outcome, tokens_in FROM movies.bot_requests WHERE tg_id = $1 ORDER BY id', [ALICE]);
+    assert.deepEqual(rows.map((r) => r.outcome), ['answered', 'cached']);
+    assert.equal(rows[1].tokens_in, 0);
+  });
+
+  test('paraphrase with a near-identical embedding hits the cache; a different meaning does not', async () => {
+    meaning['хто лиходій у Spider-Man 2'] = 42;
+    meaning['лиходій у фільмі Spider-Man 2 — хто він'] = 42; // same vector: distance 0
+    meaning['хто режисер Spider-Man 2'] = 43;
+    await ask(ALICE, 'хто лиходій у Spider-Man 2');
+    await age(ALICE, '1 minute');
+    assert.ok(!(await ask(ALICE, 'лиходій у фільмі Spider-Man 2 — хто він')).viaAgent);
+    await age(ALICE, '1 minute');
+    assert.ok((await ask(ALICE, 'хто режисер Spider-Man 2')).viaAgent);
+  });
+
+  test('cache is per language: the English question does not get the Ukrainian answer', async () => {
+    meaning['чим закінчується Titanic'] = 50;
+    meaning['how does Titanic end'] = 50; // the embedding says "same", the language says "no"
+    await ask(ALICE, 'чим закінчується Titanic');
+    await age(ALICE, '1 minute');
+    assert.ok((await ask(ALICE, 'how does Titanic end')).viaAgent);
+  });
+
+  test('hour limit: the 11th question says when the next one is possible', async () => {
+    await owner().query(
+      `INSERT INTO movies.bot_requests (tg_id, question, outcome, created_at)
+       SELECT $1, 'q' || g, 'answered', now() - make_interval(mins => 50 - g) FROM generate_series(1, 10) g`, [ALICE]);
+    const r = await ask(ALICE, 'ще одне питання');
+    assert.ok(!r.viaAgent);
+    assert.match(r.text, /Ліміт 10 питань на годину вичерпано\. Наступне питання о \d{2}:\d{2} \(через \d+ хв\)/);
+  });
+
+  test('personal daily tokens: refused until midnight Kyiv time', async () => {
+    await owner().query(`INSERT INTO movies.bot_requests (tg_id, question, outcome, tokens_in, created_at)
+                         VALUES ($1, 'big', 'answered', 25000, now() - interval '1 minute')`, [ALICE]);
+    const r = await ask(ALICE, 'питання');
+    assert.match(r.text, /Ваші токени на сьогодні закінчились\. Агент знову буде доступний о 00:00 \(через/);
+  });
+
+  test('global daily budget: everyone is refused with the time it resets', async () => {
+    await handleUpdate(msg(ADMIN, '/help'), deps); // the admin's tokens count toward the shared budget
+    await owner().query(`INSERT INTO movies.bot_requests (tg_id, question, outcome, tokens_in, created_at)
+                         VALUES ($1, 'all', 'answered', 145000, now() - interval '1 hour')`, [ADMIN]);
+    try {
+      const r = await ask(ALICE, 'питання');
+      assert.match(r.text, /^Токени на сьогодні закінчились\. Агент знову буде доступний о 00:00/);
+    } finally {
+      await owner().query(`DELETE FROM movies.bot_requests WHERE tg_id = $1`, [ADMIN]);
+    }
+  });
+
+  test("Groq's own daily limit: says when Groq will accept requests again, and blocks the next questions too", async () => {
+    agentImpl = async () => { throw new RateLimitError(2 * 3600 + 5 * 60, 'tokens per day (TPD)'); };
+    try {
+      const r = await ask(ALICE, 'питання');
+      assert.match(r.text, /Токени на сьогодні закінчились\. Агент знову буде доступний о \d{2}:\d{2} \(через 2 год 5 хв\)/);
+      await age(ALICE, '1 minute');
+      const next = await ask(ALICE, 'інше питання');
+      assert.ok(!next.viaAgent);
+      assert.match(next.text, /через 2 год 5 хв|через 2 год 4 хв/);
+    } finally {
+      agentImpl = async (q) => ({ answer: `**Titanic** (1997) — ${q}`, usage: { input: 1500, output: 200 }, toolCalls: [{}], citedFilms: ['Titanic'] });
+    }
+  });
+
+  test('one question at a time per user', async () => {
+    const first = await handleUpdate(msg(ALICE, 'перше'), deps);
+    assert.ok(first.job);
+    const second = await handleUpdate(msg(ALICE, 'друге'), deps);
+    assert.match((second.actions[0] as { text: string }).text, /ще відповідаю/);
+    await answerJob(first.job!.id, deps);
+  });
+
+  test('a banned user gets nothing', async () => {
+    await handleUpdate(msg(ADMIN, `/ban ${ALICE}`), deps);
+    assert.deepEqual((await handleUpdate(msg(ALICE, 'питання'), deps)).actions, []);
+    await handleUpdate(msg(ADMIN, `/unban ${ALICE}`), deps);
+  });
+
+  test('admin /stats reports today', async () => {
+    const r = await handleUpdate(msg(ADMIN, '/stats'), deps);
+    assert.match((r.actions[0] as { text: string }).text, /Токени: .* з 150/);
+  });
+});
+
+describe('texts', () => {
+  test('answers are HTML-escaped, Markdown bold becomes <b>', () => {
+    assert.equal(answerToHtml('**Tom & Jerry** <script>'), '<b>Tom &amp; Jerry</b> &lt;script&gt;');
+  });
+  test('durations and times', () => {
+    assert.equal(duration(12), '12 с');
+    assert.equal(duration(4 * 60), '4 хв');
+    assert.equal(duration(3 * 3600 + 12 * 60), '3 год 12 хв');
+    const now = new Date('2026-12-14T13:28:00Z'); // 15:28 Kyiv
+    assert.equal(availableAt(new Date('2026-12-14T13:40:00Z'), now), 'о 15:40 (через 12 хв)');
+    assert.equal(availableAt(new Date('2026-12-14T22:00:00Z'), now), 'о 00:00 (через 8 год 32 хв)');
+  });
+});
+
+describe('failures are never silent', () => {
+  const textOf = (a: unknown) => (a as { text: string }).text;
+
+  test('Ollama down: user is told which service, admin gets the cause once, user is not left busy, token masked', async () => {
+    await handleUpdate(msg(BOB, '/start'), deps);
+    await handleUpdate(press(ADMIN, `approve:${BOB}`), deps);
+    await age(BOB, '2 hours');
+    const secret = `123456789:${'A'.repeat(35)}`;
+    const broken: Deps = { ...deps, embed: async () => { throw new Error(`Ollama is not reachable ${secret}`); } };
+    const first = await handleUpdate(msg(BOB, 'запит під час збою'), broken);
+    assert.deepEqual(first.actions.map((a) => (a as { chat_id: number }).chat_id), [BOB, ADMIN]);
+    assert.match(textOf(first.actions[0]), /Не працює: Ollama.*зверніться до адміна/s);
+    assert.match(textOf(first.actions[1]), /Ollama is not reachable \*\*\*.*Запустіть Ollama/s);
+
+    await age(BOB, '1 minute');
+    assert.equal((await handleUpdate(msg(BOB, 'запит під час збою'), broken)).actions.length, 1, 'admin is not flooded');
+    await age(BOB, '1 minute');
+    assert.ok((await ask(BOB, 'запит після збою')).viaAgent);
+
+    const logged = recentProblems(10).filter((l) => l.includes('[ollama]'));
+    assert.equal(logged.length, 2);
+    assert.ok(logged.every((l) => !l.includes(secret)));
+  });
+
+  test('tokens ran out: user told until when, admin told once per period', async () => {
+    // Later than any period an earlier test announced.
+    const { shouldTellTokens } = await import('./alerts.ts');
+    shouldTellTokens(new Date(0), Number.MAX_SAFE_INTEGER);
+    await owner().query(`INSERT INTO movies.bot_state (key, value) VALUES ('groq_blocked_until', (now() + interval '90 minutes')::text)
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
+    await age(BOB, '1 minute');
+    const first = await handleUpdate(msg(BOB, 'ще питання'), deps);
+    assert.match(textOf(first.actions[0]), /Токени на сьогодні закінчились/);
+    assert.equal((first.actions[1] as { chat_id: number }).chat_id, ADMIN);
+    assert.match(textOf(first.actions[1]), /ліміт Groq/);
+    await age(BOB, '1 minute');
+    assert.equal((await handleUpdate(msg(BOB, 'ще питання'), deps)).actions.length, 1);
+    await owner().query("DELETE FROM movies.bot_state WHERE key = 'groq_blocked_until'");
+  });
+
+  test('unexpected failure before any check still answers', async () => {
+    const bad = msg(ADMIN, 'x');
+    (bad.message as { text: unknown }).text = 42; // not a string: trim() throws
+    assert.match(textOf((await handleUpdate(bad, deps)).actions[0]), /Внутрішня помилка/);
+    assert.match(textOf((await handleUpdate(msg(ADMIN, '/errors'), deps)).actions[0]), /Останні проблеми/);
+  });
+
+  test('errors are recognised', () => {
+    const pg = (code: string) => Object.assign(new Error('x'), { code });
+    assert.equal(classify(pg('ECONNREFUSED')), 'postgres');
+    assert.equal(classify(pg('57P01')), 'postgres');
+    assert.equal(classify(new Error('Groq 401: invalid key')), 'groq_key');
+    assert.equal(classify(new Error('Groq 503: overloaded')), 'groq');
+    assert.equal(classify(new Error('Groq is not reachable (ENOTFOUND)')), 'groq');
+    assert.equal(classify(pg('23505')), 'internal');
+  });
+
+  test('monitor: alerts after two failures, once; retries an undelivered alert; reports recovery', async () => {
+    let up = true;
+    let delivered = false;
+    let time = 0;
+    const sent: string[] = [];
+    const tick = createMonitor(
+      [{ id: 'ollama', run: async () => { if (!up) throw new Error('ECONNREFUSED'); } }],
+      async (m) => { sent.push(m); return delivered; }, () => time);
+    await tick();
+    up = false;
+    await tick();
+    assert.equal(sent.length, 0, 'one failure may be a restart');
+    await tick();
+    assert.equal(sent.length, 1);
+    delivered = true;
+    await tick();
+    assert.equal(sent.length, 2, 'not delivered: sent again');
+    await tick();
+    assert.equal(sent.length, 2, 'delivered: not repeated');
+    up = true;
+    time = 300_000;
+    await tick();
+    assert.match(sent[2]!, /Знову працює: Ollama.*5 хв/);
+  });
+});

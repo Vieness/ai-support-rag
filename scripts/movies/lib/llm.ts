@@ -2,8 +2,10 @@
 import { env, requireEnv } from '../../lib/env.ts';
 
 export const config = {
-  // .env points containers at host.docker.internal; these scripts run on the host itself.
-  ollamaUrl: (env.OLLAMA_BASE_URL ?? 'http://localhost:11434').replace('host.docker.internal', 'localhost'),
+  // .env points containers at host.docker.internal; on the host itself that name may not resolve.
+  ollamaUrl: env.RUNNING_IN_DOCKER
+    ? (env.OLLAMA_BASE_URL ?? 'http://host.docker.internal:11434')
+    : (env.OLLAMA_BASE_URL ?? 'http://localhost:11434').replace('host.docker.internal', 'localhost'),
   embeddingModel: env.EMBEDDING_MODEL ?? 'bge-m3',
   embeddingDim: Number(env.EMBEDDING_DIM ?? 1024),
   groqModel: env.GROQ_MODEL ?? 'openai/gpt-oss-120b',
@@ -87,6 +89,27 @@ export interface ChatOptions {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Groq asks to wait longer than is worth waiting: its daily token/request limit, not the per-minute one. */
+export class RateLimitError extends Error {
+  readonly retryAfterSec: number;
+  constructor(retryAfterSec: number, detail: string) {
+    super(`Groq rate limit: retry in ${retryAfterSec}s. ${detail}`);
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+const MAX_WAIT_SEC = 60;
+
+/** Seconds Groq asks to wait: the retry-after header, or "try again in 7m12.5s" in the error text. */
+export function parseRetryAfter(header: string | null, body: string): number | undefined {
+  const fromHeader = Number(header);
+  if (header && Number.isFinite(fromHeader) && fromHeader > 0) return Math.ceil(fromHeader);
+  const m = body.match(/try again in\s+(?:(\d+)h)?\s*(?:(\d+)m(?!s))?\s*(?:([\d.]+)(ms|s))?/i);
+  if (!m || !(m[1] || m[2] || m[3])) return undefined;
+  const sec = m[4] === 'ms' ? Number(m[3] ?? 0) / 1000 : Number(m[3] ?? 0);
+  return Math.max(1, Math.ceil(Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + sec));
+}
+
 export async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Promise<ChatResult> {
   const key = requireEnv('GROQ_API_KEY', 'Get a free key at console.groq.com');
   const body = JSON.stringify({
@@ -101,15 +124,30 @@ export async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Pro
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body,
+  }).catch((e: Error & { cause?: { code?: string } }) => {
+    throw new Error(`Groq is not reachable (${e.cause?.code ?? e.message})`);
   });
 
   let res = await request();
   // Free tier has a tokens-per-minute limit: wait as long as Groq says, then retry.
+  // A longer wait means the daily limit: give up at once and say until when (RateLimitError).
   for (let attempt = 1; (res.status === 429 || res.status >= 500) && attempt <= 5; attempt++) {
-    const wait = Math.min(Number(res.headers.get('retry-after')) || 2 * attempt, 60);
+    let wait = 2 * attempt;
+    if (res.status === 429) {
+      const text = await res.text();
+      const asked = parseRetryAfter(res.headers.get('retry-after'), text);
+      if ((asked ?? 0) > MAX_WAIT_SEC || /per day|\(TPD\)|\(RPD\)/i.test(text)) {
+        throw new RateLimitError(asked ?? 3600, text.slice(0, 300));
+      }
+      wait = asked ?? wait;
+    }
     (opts.onRetry ?? ((s) => console.error(`Groq ${res.status}, retrying in ${s}s...`)))(wait);
     await sleep(wait * 1000);
     res = await request();
+  }
+  if (res.status === 429) {
+    const text = await res.text();
+    throw new RateLimitError(parseRetryAfter(res.headers.get('retry-after'), text) ?? MAX_WAIT_SEC, text.slice(0, 300));
   }
   if (!res.ok) {
     const text = await res.text();
