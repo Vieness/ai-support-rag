@@ -1,6 +1,7 @@
 // What the bot says. Replies are sent with parse_mode HTML, so dynamic text must go through escapeHtml.
 import { botConfig } from './config.ts';
 import { maskSecrets } from './log.ts';
+import type { BotUser } from './store.ts';
 import { PROBLEMS, type ProblemId } from './problems.ts';
 
 export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -73,8 +74,18 @@ export const texts = {
     `🟢 Знову працює: ${up.map(({ id, sec }) => `${escapeHtml(PROBLEMS[id].name)} (простій ${duration(sec)})`).join(', ')}`,
   tokensReport: (until: Date, source: 'budget' | 'groq') =>
     `🟡 <b>Токени закінчились</b>: ${source === 'budget' ? 'використано денний бюджет бота' : 'вичерпано ліміт Groq'}.\nАгент знову буде доступний ${availableAt(until)}.`,
+  /** Every user with the commands that change their access, as tappable links. */
+  userList: (users: BotUser[], adminId: number) => {
+    const status = { approved: '✅ має доступ', pending: '⏳ чекає на рішення', denied: '❌ відмовлено', banned: '⛔ заблоковано' };
+    return `<b>Користувачі</b>\n\n${users.map((u) => {
+      const name = `<b>${escapeHtml(u.first_name ?? 'Без імені')}</b>${u.username ? ` @${escapeHtml(u.username)}` : ''}`;
+      if (u.tg_id === adminId) return `${name} · ви, адмін`;
+      const actions = [u.status !== 'approved' && `Схвалити: /approve_${u.tg_id}`, u.status !== 'banned' && `Заблокувати: /ban_${u.tg_id}`];
+      return `${name} · ${status[u.status]}\n${actions.filter(Boolean).join('\n')}`;
+    }).join('\n\n')}`.slice(0, 3900);
+  },
   errorList: (lines: string[]) =>
     lines.length ? `<b>Останні проблеми</b>\n${lines.map((l) => `<code>${escapeHtml(l.slice(0, 350))}</code>`).join('\n\n')}` : 'Проблем у логах немає.',
   notAllowed: 'Ця дія доступна лише адміну.',
-  adminOnlyCommands: 'Команди адміна: /stats, /errors, /ban &lt;id&gt;, /unban &lt;id&gt;, /approve &lt;id&gt;',
+  adminOnlyCommands: 'Команди адміна: /users, /stats, /errors, /ban &lt;id&gt;, /unban &lt;id&gt;, /approve &lt;id&gt;',
 };

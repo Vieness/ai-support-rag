@@ -55,6 +55,14 @@ export async function markReminded(tgId: number): Promise<void> {
   await pool().query('UPDATE movies.bot_users SET reminded = true WHERE tg_id = $1', [tgId]);
 }
 
+/** Latest users first, for the admin's /users. */
+export async function listUsers(limit = 30): Promise<BotUser[]> {
+  const { rows } = await pool().query<BotUser>(
+    `SELECT tg_id::float8 AS tg_id, username, first_name, status, reminded FROM movies.bot_users
+      ORDER BY (status = 'pending') DESC, created_at DESC LIMIT $1`, [limit]);
+  return rows;
+}
+
 /** A denied user applies again. Returns undefined, or the time from which it is allowed. */
 export async function reapply(tgId: number): Promise<Date | undefined> {
   const { rows } = await pool().query<{ allowed_at: Date; due: boolean }>(

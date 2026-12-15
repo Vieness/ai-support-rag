@@ -231,7 +231,7 @@ async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>): Prom
   const target = Number(m[2]);
   const user = await store.setStatus(target, approve ? 'approved' : 'denied', cb.from.id);
   const verdict = !user ? 'Користувача не знайдено.' : approve ? '✅ Схвалено' : '❌ Відхилено';
-  const undo = user && !approve ? `\nПередумали? /approve ${target}` : '';
+  const undo = user && !approve ? `\nПередумали? /approve_${target}` : '';
   const actions: Action[] = [{ kind: 'answer_callback', callback_query_id: cb.id, text: verdict }];
   if (cb.message?.text) {
     actions.push({ kind: 'edit', chat_id: cb.message.chat.id, message_id: cb.message.message_id, text: texts.decided(escapeHtml(cb.message.text), verdict + undo) });
@@ -242,7 +242,9 @@ async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>): Prom
 
 /** `approved`: the user to tell that access is open. */
 async function adminCommand(cmd: string, adminId: number): Promise<{ reply: string; approved?: number }> {
-  const [name, arg] = cmd.split(/\s+/);
+  // "/approve_123" is the tappable form of "/approve 123": Telegram makes a link of a command without spaces.
+  const [name, arg] = cmd.split(/[\s_]+/);
+  if (name === '/users') return { reply: texts.userList(await store.listUsers(), adminId) };
   if (name === '/stats') {
     const s = await store.todayStats();
     const left = Math.max(0, botConfig.dailyTokens - s.tokens);

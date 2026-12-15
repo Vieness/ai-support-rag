@@ -121,7 +121,7 @@ describe('denied users', () => {
   test('told once when to apply again; after 24 h /start sends a new request; the admin can change their mind', async () => {
     await handleUpdate(msg(CAROL, '/start'), deps);
     const denied = await handleUpdate(press(ADMIN, `deny:${CAROL}`), deps);
-    assert.match(textOf(denied.actions[1]), new RegExp(`/approve ${CAROL}`));
+    assert.match(textOf(denied.actions[1]), new RegExp(`/approve_${CAROL}`));
 
     assert.match(textOf((await handleUpdate(msg(CAROL, '/start'), deps)).actions[0]), /Подати нову можна/);
     assert.deepEqual((await handleUpdate(msg(CAROL, '/start'), deps)).actions, []);
@@ -131,7 +131,9 @@ describe('denied users', () => {
     assert.deepEqual((await handleUpdate(msg(CAROL, '/start'), deps)).actions.map((a) => a.kind), ['text', 'approval']);
 
     await handleUpdate(press(ADMIN, `deny:${CAROL}`), deps);
-    const undo = await handleUpdate(msg(ADMIN, `/approve ${CAROL}`), deps);
+    const list = textOf((await handleUpdate(msg(ADMIN, '/users'), deps)).actions[0]);
+    assert.match(list, new RegExp(`відмовлено\\nСхвалити: /approve_${CAROL}`));
+    const undo = await handleUpdate(msg(ADMIN, `/approve_${CAROL}`), deps);
     assert.deepEqual(undo.actions.map((a) => (a as { chat_id: number }).chat_id), [ADMIN, CAROL]);
   });
 
