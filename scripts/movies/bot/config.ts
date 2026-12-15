@@ -16,6 +16,9 @@ export const botConfig = {
   /** A question is refused unless this many tokens are left: one agent run costs 2–8k. */
   reserveTokens: 8_000,
 
+  /** A denied user may apply again after this long (a banned one never). */
+  reapplyHours: 24,
+
   minIntervalSec: 15,
   perHour: 10,
   maxQuestionChars: 300,

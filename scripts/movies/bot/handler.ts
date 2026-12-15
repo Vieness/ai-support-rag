@@ -104,7 +104,16 @@ async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult
   if (isAdmin && user.status !== 'approved') await store.setStatus(from.id, 'approved', from.id);
 
   if (!isAdmin && user.status !== 'approved') {
-    if (created) {
+    let applies = created;
+    if (user.status === 'denied' && /^\/start\b/.test(msg.text ?? '')) {
+      const allowedAt = await store.reapply(from.id);
+      applies = !allowedAt;
+      if (allowedAt && !user.reminded) {
+        await store.markReminded(from.id); // say it once, then stay silent
+        return { actions: [text(chatId, texts.deniedUntil(allowedAt))] };
+      }
+    }
+    if (applies) {
       return {
         actions: [
           text(chatId, texts.requestSent),
@@ -126,7 +135,9 @@ async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult
   if (!question) return { actions: [text(chatId, texts.textOnly)] };
   if (/^\/(start|help)\b/.test(question)) return { actions: [text(chatId, texts.help)] };
   if (question.startsWith('/')) {
-    return { actions: [text(chatId, isAdmin ? await adminCommand(question, from.id) : texts.help)] };
+    if (!isAdmin) return { actions: [text(chatId, texts.help)] };
+    const { reply, approved } = await adminCommand(question, from.id);
+    return { actions: [text(chatId, reply), ...(approved ? [text(approved, texts.approved)] : [])] };
   }
   if (question.length > botConfig.maxQuestionChars) return { actions: [text(chatId, texts.tooLong)] };
 
@@ -220,35 +231,38 @@ async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>): Prom
   const target = Number(m[2]);
   const user = await store.setStatus(target, approve ? 'approved' : 'denied', cb.from.id);
   const verdict = !user ? 'Користувача не знайдено.' : approve ? '✅ Схвалено' : '❌ Відхилено';
+  const undo = user && !approve ? `\nПередумали? /approve ${target}` : '';
   const actions: Action[] = [{ kind: 'answer_callback', callback_query_id: cb.id, text: verdict }];
   if (cb.message?.text) {
-    actions.push({ kind: 'edit', chat_id: cb.message.chat.id, message_id: cb.message.message_id, text: texts.decided(escapeHtml(cb.message.text), verdict) });
+    actions.push({ kind: 'edit', chat_id: cb.message.chat.id, message_id: cb.message.message_id, text: texts.decided(escapeHtml(cb.message.text), verdict + undo) });
   }
   if (user) actions.push(text(target, approve ? texts.approved : texts.denied));
   return actions;
 }
 
-async function adminCommand(cmd: string, adminId: number): Promise<string> {
+/** `approved`: the user to tell that access is open. */
+async function adminCommand(cmd: string, adminId: number): Promise<{ reply: string; approved?: number }> {
   const [name, arg] = cmd.split(/\s+/);
   if (name === '/stats') {
     const s = await store.todayStats();
     const left = Math.max(0, botConfig.dailyTokens - s.tokens);
     const asked = s.answered + s.cached;
-    return [
+    return { reply: [
       '<b>Сьогодні</b>',
       `Користувачів зі доступом: ${s.users}, заявок у черзі: ${s.pending}`,
       `Питань: ${s.requests} (відповідей агента ${s.answered}, з кешу ${s.cached}, відмов ${s.refused}, помилок ${s.errors})`,
       `Кеш: ${asked ? Math.round((100 * s.cached) / asked) : 0}% відповідей`,
       `Токени: ${s.tokens.toLocaleString('uk-UA')} з ${botConfig.dailyTokens.toLocaleString('uk-UA')} (лишилось ${left.toLocaleString('uk-UA')})`,
-    ].join('\n');
+    ].join('\n') };
   }
-  if (name === '/errors') return texts.errorList(recentProblems());
+  if (name === '/errors') return { reply: texts.errorList(recentProblems()) };
   const status = ({ '/ban': 'banned', '/unban': 'approved', '/approve': 'approved' } as const)[name as '/ban' | '/unban' | '/approve'];
   const target = Number(arg);
-  if (!status || !Number.isInteger(target) || target <= 0) return texts.adminOnlyCommands;
-  if (target === adminId) return 'Себе змінити не можна.';
+  if (!status || !Number.isInteger(target) || target <= 0) return { reply: texts.adminOnlyCommands };
+  if (target === adminId) return { reply: 'Себе змінити не можна.' };
   const user = await store.setStatus(target, status, adminId);
-  return user ? `Готово: ${target} → ${status}` : `Користувача ${target} немає в базі.`;
+  if (!user) return { reply: `Користувача ${target} немає в базі.` };
+  return { reply: `Готово: ${target} → ${status}`, ...(status === 'approved' && { approved: target }) };
 }
 
 // ---------- one agent run at a time ----------

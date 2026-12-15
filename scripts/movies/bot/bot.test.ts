@@ -114,6 +114,34 @@ describe('access', () => {
   });
 });
 
+describe('denied users', () => {
+  const textOf = (a: unknown) => (a as { text: string }).text;
+  const CAROL = 990_000_000_004;
+
+  test('told once when to apply again; after 24 h /start sends a new request; the admin can change their mind', async () => {
+    await handleUpdate(msg(CAROL, '/start'), deps);
+    const denied = await handleUpdate(press(ADMIN, `deny:${CAROL}`), deps);
+    assert.match(textOf(denied.actions[1]), new RegExp(`/approve ${CAROL}`));
+
+    assert.match(textOf((await handleUpdate(msg(CAROL, '/start'), deps)).actions[0]), /Подати нову можна/);
+    assert.deepEqual((await handleUpdate(msg(CAROL, '/start'), deps)).actions, []);
+
+    await owner().query("UPDATE movies.bot_users SET decided_at = decided_at - interval '25 hours' WHERE tg_id = $1", [CAROL]);
+    assert.deepEqual((await handleUpdate(msg(CAROL, 'фільм'), deps)).actions, [], 'only /start applies');
+    assert.deepEqual((await handleUpdate(msg(CAROL, '/start'), deps)).actions.map((a) => a.kind), ['text', 'approval']);
+
+    await handleUpdate(press(ADMIN, `deny:${CAROL}`), deps);
+    const undo = await handleUpdate(msg(ADMIN, `/approve ${CAROL}`), deps);
+    assert.deepEqual(undo.actions.map((a) => (a as { chat_id: number }).chat_id), [ADMIN, CAROL]);
+  });
+
+  test('a banned user cannot apply again', async () => {
+    await handleUpdate(msg(ADMIN, `/ban ${CAROL}`), deps);
+    await owner().query("UPDATE movies.bot_users SET decided_at = decided_at - interval '25 hours' WHERE tg_id = $1", [CAROL]);
+    assert.deepEqual((await handleUpdate(msg(CAROL, '/start'), deps)).actions, []);
+  });
+});
+
 describe('questions, limits, cache', () => {
   beforeEach(async () => {
     await owner().query('DELETE FROM movies.bot_requests WHERE tg_id = $1', [ALICE]);

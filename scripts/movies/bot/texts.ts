@@ -46,7 +46,8 @@ export const texts = {
   approvalRequest: (name: string, username: string | undefined, id: number) =>
     `Нова заявка на доступ до бота:\n<b>${escapeHtml(name)}</b>${username ? ` @${escapeHtml(username)}` : ''}\nID: <code>${id}</code>`,
   approved: 'Доступ відкрито! Напишіть назву фільму або опишіть сюжет, і я знайду, що це за фільм і що в ньому відбувається.',
-  denied: 'На жаль, заявку на доступ відхилено.',
+  denied: `На жаль, заявку на доступ відхилено. Подати нову можна через ${botConfig.reapplyHours} год: надішліть /start.`,
+  deniedUntil: (at: Date) => `Заявку відхилено. Подати нову можна ${availableAt(at)}: надішліть /start.`,
   decided: (text: string, verdict: string) => `${text}\n\n${verdict}`,
   help:
     'Напишіть питання про фільм, наприклад:\n' +

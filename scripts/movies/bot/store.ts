@@ -55,6 +55,19 @@ export async function markReminded(tgId: number): Promise<void> {
   await pool().query('UPDATE movies.bot_users SET reminded = true WHERE tg_id = $1', [tgId]);
 }
 
+/** A denied user applies again. Returns undefined, or the time from which it is allowed. */
+export async function reapply(tgId: number): Promise<Date | undefined> {
+  const { rows } = await pool().query<{ allowed_at: Date; due: boolean }>(
+    `SELECT decided_at + make_interval(hours => $2) AS allowed_at, decided_at + make_interval(hours => $2) <= now() AS due
+       FROM movies.bot_users WHERE tg_id = $1`, [tgId, botConfig.reapplyHours]);
+  const r = rows[0];
+  if (r && !r.due) return r.allowed_at;
+  await pool().query(
+    "UPDATE movies.bot_users SET status = 'pending', reminded = false, decided_at = NULL, decided_by = NULL WHERE tg_id = $1 AND status = 'denied'",
+    [tgId]);
+  return undefined;
+}
+
 // ---------- limits ----------
 
 export type Gate =
