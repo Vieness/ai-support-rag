@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { env, ROOT } from '../../lib/env.ts';
 import { maskSecrets, recentProblems } from './log.ts';
+import { checkBackup } from './monitor.ts';
 import { trigger, workflow } from './webhook.ts';
 
 let problems = 0;
@@ -31,7 +32,7 @@ async function check(what: string, fix: string, fn: () => unknown): Promise<void
 }
 
 console.log('Services');
-const SERVICES = ['postgres', 'redis', 'n8n', 'n8n-worker', 'movie-agent', 'webhook-proxy', 'tunnel'];
+const SERVICES = ['postgres', 'redis', 'n8n', 'n8n-worker', 'movie-agent', 'webhook-proxy', 'tunnel', 'backup'];
 await check('Docker', 'start Docker Desktop; if it hangs: docker desktop restart', () => {
   const state = new Map(compose('ps', '-a', '--format', '{{.Service}}\t{{.State}}\t{{.Health}}')
     .split(/\r?\n/).filter(Boolean).map((l) => { const [s = '', st = '', h = ''] = l.split('\t'); return [s, { st, h }] as const; }));
@@ -63,7 +64,8 @@ await check('ngrok', 'npm run bot:tunnel', async () => {
   // Without Telegram's secret header an active trigger answers 403, an inactive one 404.
   const r = await get(`${url}/webhook/${trigger.webhookId}/webhook`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   const ngrokError = r.headers.get('ngrok-error-code');
-  if (ngrokError) bad(`ngrok is offline (${ngrokError})`, 'npm run bot:tunnel; docker compose logs tunnel');
+  if (ngrokError === 'ERR_NGROK_8012') bad('ngrok works, but webhook-proxy does not answer it', 'docker compose --profile tunnel up -d webhook-proxy');
+  else if (ngrokError) bad(`ngrok is offline (${ngrokError})`, 'npm run bot:tunnel; docker compose logs tunnel');
   else if (r.status === 403) ok(`${url} → n8n, Telegram trigger is active`);
   else if (r.status === 404) bad('The bot workflow is not active in n8n', 'npm run bot:n8n');
   else bad(`Unexpected answer ${r.status} from the webhook`, 'docker compose logs webhook-proxy n8n');
@@ -94,6 +96,11 @@ await check('n8n history', 'docker compose logs postgres', () => {
     if (hex) try { detail = ` · ${maskSecrets(n8nError(Buffer.from(hex, 'hex').toString('utf8')))}`; } catch { detail = ' · see Executions in n8n'; }
     console.log(`   ${when} ${status}${detail}`);
   }
+});
+
+await check('Backups', 'docker compose logs backup', () => {
+  checkBackup(join(ROOT, 'logs', 'backup.status'), Number(env.BACKUP_INTERVAL_SECONDS) || 86_400);
+  ok('Backups: fresh');
 });
 
 console.log('\nLast problems (logs/)');

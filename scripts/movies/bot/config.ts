@@ -24,6 +24,8 @@ export const botConfig = {
   maxQuestionChars: 300,
   /** Questions waiting for the agent; beyond this the bot says it is busy. */
   maxQueue: 5,
+  /** One agent run, waiting for Groq's per-minute limit included. It frees the queue; n8n itself waits 300 s. */
+  answerTimeoutSec: 150,
   /** A request marked busy longer than this is considered lost (n8n never asked for the answer). */
   busyTimeoutSec: 300,
 

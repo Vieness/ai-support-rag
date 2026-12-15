@@ -2,7 +2,7 @@
 // Test users have ids 990000000001+ and are deleted afterwards.  Run: npm run bot:test
 import { after, before, beforeEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,11 +16,11 @@ process.env.BOT_LOG_DIR = mkdtempSync(join(tmpdir(), 'bot-log-'));
 
 const { db, closeDb } = await import('../../lib/db.ts');
 const { RateLimitError } = await import('../lib/llm.ts');
-const { handleUpdate, answerJob } = await import('./handler.ts');
+const { handleUpdate, answerJob, undelivered } = await import('./handler.ts');
 const { classify } = await import('./problems.ts');
 const { recentProblems } = await import('./log.ts');
-const { createMonitor } = await import('./monitor.ts');
-const { answerToHtml, availableAt, duration } = await import('./texts.ts');
+const { checkBackup, createMonitor } = await import('./monitor.ts');
+const { answerToHtml, availableAt, duration, texts } = await import('./texts.ts');
 type Deps = import('./handler.ts').Deps;
 type AgentResult = import('./handler.ts').AgentResult;
 
@@ -335,6 +335,41 @@ describe('failures are never silent', () => {
     assert.equal(classify(new Error('Groq 503: overloaded')), 'groq');
     assert.equal(classify(new Error('Groq is not reachable (ENOTFOUND)')), 'groq');
     assert.equal(classify(pg('23505')), 'internal');
+    assert.equal(classify(new Error('Groq did not answer in 60 s')), 'groq');
+    assert.equal(classify(new Error('Ollama did not answer in 30 s')), 'ollama');
+    assert.equal(classify(new Error('Groq 404 (model "x" may be retired)')), 'groq_model');
+    assert.equal(classify(new Error('Groq 400: {"code":"model_decommissioned"}')), 'groq_model');
+  });
+
+  test('a reply Telegram refuses is sent again as plain text; a blocked bot is not an alarm', async () => {
+    const sent: { text?: string }[] = [];
+    const alerts: string[] = [];
+    const ok = (async (_: string, body: object) => { sent.push(body); }) as unknown as Parameters<typeof undelivered>[1];
+    const broken = (async () => { throw new Error('chat not found'); }) as unknown as Parameters<typeof undelivered>[1];
+    const tell = async (m: string) => { alerts.push(m); return true; };
+    assert.equal(await undelivered({ chat_id: BOB, text: '<b>A &amp; B</b> <i', error: "can't parse entities" }, ok, tell), 'resent');
+    assert.equal(sent[0]!.text, 'A & B ');
+    assert.equal(await undelivered({ chat_id: BOB, text: 'x', error: 'Forbidden: bot was blocked by the user' }, ok, tell), 'blocked');
+    assert.equal(sent.length, 1);
+    assert.equal(await undelivered({ chat_id: BOB, text: 'x', error: 'chat not found' }, broken, tell), 'failed');
+    assert.equal(alerts.length, 1);
+  });
+
+  test('an outage names its cause first; services it took down are one line', () => {
+    const m = texts.servicesDown([{ id: 'n8n', detail: 'ECONNRESET' }, { id: 'redis', detail: 'ENOTFOUND' }, { id: 'n8n_worker', detail: 'x' }]);
+    assert.match(m, /Redis.*docker compose up -d redis.*Через це не працює: n8n, n8n-worker/s);
+    assert.doesNotMatch(m, /up -d n8n/);
+    assert.match(texts.servicesDown([{ id: 'n8n', detail: 'ECONNREFUSED' }]), /docker compose up -d n8n/);
+  });
+
+  test('backup status: fresh is fine; failed, old and missing are problems', () => {
+    const file = join(process.env.BOT_LOG_DIR!, 'backup.status');
+    assert.throws(() => checkBackup(file, 3600), /no backup/);
+    writeFileSync(file, 'ok 20261215_135334\n');
+    checkBackup(file, 3600);
+    assert.throws(() => checkBackup(file, 3600, Date.now() + 3 * 3600_000), /3 h old/);
+    writeFileSync(file, 'FAILED: n8n (20261215_135334)\n');
+    assert.throws(() => checkBackup(file, 3600), /FAILED: n8n/);
   });
 
   test('monitor: alerts after two failures, once; retries an undelivered alert; reports recovery', async () => {

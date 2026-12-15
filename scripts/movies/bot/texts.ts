@@ -2,18 +2,17 @@
 import { botConfig } from './config.ts';
 import { maskSecrets } from './log.ts';
 import type { BotUser } from './store.ts';
-import { PROBLEMS, type ProblemId } from './problems.ts';
+import { CAUSED_BY, PROBLEMS, type ProblemId } from './problems.ts';
 
 export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** The agent writes light Markdown (**bold**); Telegram gets the HTML equivalent. */
 export function answerToHtml(answer: string): string {
-  return escapeHtml(answer)
+  return escapeHtml(answer.slice(0, 3500)) // before the tags are added: half a tag would be refused
     .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
     .replace(/__(.+?)__/g, '<i>$1</i>')
     .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .replace(/\*\*/g, '')
-    .slice(0, 3900);
+    .replace(/\*\*/g, '');
 }
 
 const clock = new Intl.DateTimeFormat('uk-UA', { timeZone: botConfig.timeZone, hour: '2-digit', minute: '2-digit' });
@@ -67,9 +66,14 @@ export const texts = {
   /** For the user: which service is down, without technical details. */
   problem: (id: ProblemId) =>
     `⚠️ Не вдалося відповісти. Не працює: ${escapeHtml(PROBLEMS[id].name)}.\nСпробуйте пізніше, а якщо не допоможе, зверніться до адміна.`,
-  servicesDown: (down: { id: ProblemId; detail: string }[]) =>
-    `🔴 <b>Бот фільмів: збій</b>\n\n${down.map(({ id, detail }) =>
-      `<b>${escapeHtml(PROBLEMS[id].name)}</b>\n<code>${escapeHtml(maskSecrets(detail).slice(0, 300))}</code>\n→ ${escapeHtml(PROBLEMS[id].fix)}`).join('\n\n')}`,
+  servicesDown: (down: { id: ProblemId; detail: string }[]) => {
+    const isConsequence = ({ id }: { id: ProblemId }) => down.some((d) => CAUSED_BY[id]?.includes(d.id));
+    const causes = down.filter((d) => !isConsequence(d)).map(({ id, detail }) =>
+      `<b>${escapeHtml(PROBLEMS[id].name)}</b>\n<code>${escapeHtml(maskSecrets(detail).slice(0, 300))}</code>\n→ ${escapeHtml(PROBLEMS[id].fix)}`);
+    const consequences = down.filter(isConsequence).map(({ id }) => escapeHtml(PROBLEMS[id].name));
+    if (consequences.length) causes.push(`Через це не працює: ${consequences.join(', ')}. Має піднятись саме.`);
+    return `🔴 <b>Бот фільмів: збій</b>\n\n${causes.join('\n\n')}`;
+  },
   servicesUp: (up: { id: ProblemId; sec: number }[]) =>
     `🟢 Знову працює: ${up.map(({ id, sec }) => `${escapeHtml(PROBLEMS[id].name)} (простій ${duration(sec)})`).join(', ')}`,
   tokensReport: (until: Date, source: 'budget' | 'groq') =>

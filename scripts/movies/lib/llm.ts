@@ -15,15 +15,18 @@ export const config = {
 
 // ---------- embeddings ----------
 
-export async function embed(texts: string[]): Promise<number[][]> {
+/** The default timeout fits a large indexing batch; a hung Ollama must not hang the caller for ever. */
+export async function embed(texts: string[], timeoutMs = 300_000): Promise<number[][]> {
   let res: Response;
   try {
     res = await fetch(`${config.ollamaUrl}/api/embed`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: config.embeddingModel, input: texts }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
+    if ((e as Error).name === 'TimeoutError') throw new Error(`Ollama did not answer in ${timeoutMs / 1000} s`);
     const code = (e as { cause?: { code?: string } }).cause?.code ?? (e as Error).message;
     throw new Error(`Ollama is not reachable at ${config.ollamaUrl} (${code}). Start it: ollama serve`);
   }
@@ -36,7 +39,7 @@ export async function embed(texts: string[]): Promise<number[][]> {
 }
 
 export async function embedOne(text: string): Promise<number[]> {
-  const [v] = await embed([text]);
+  const [v] = await embed([text], 30_000); // loading the model after a restart takes several seconds
   if (!v) throw new Error('Ollama returned no embedding');
   return v;
 }
@@ -99,6 +102,7 @@ export class RateLimitError extends Error {
 }
 
 const MAX_WAIT_SEC = 60;
+const REQUEST_TIMEOUT_MS = 60_000;
 
 /** Seconds Groq asks to wait: the retry-after header, or "try again in 7m12.5s" in the error text. */
 export function parseRetryAfter(header: string | null, body: string): number | undefined {
@@ -124,7 +128,9 @@ export async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Pro
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   }).catch((e: Error & { cause?: { code?: string } }) => {
+    if (e.name === 'TimeoutError') throw new Error(`Groq did not answer in ${REQUEST_TIMEOUT_MS / 1000} s`);
     throw new Error(`Groq is not reachable (${e.cause?.code ?? e.message})`);
   });
 

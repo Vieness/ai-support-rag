@@ -1,6 +1,7 @@
 // HTTP service for the movie bot, called only by n8n inside the docker network.
 //   POST /telegram  body: Telegram update        -> { actions, job? }
 //   POST /ask       body: { job_id }             -> { actions }   (runs the agent; can take a minute)
+//   POST /undelivered  body: { chat_id, text, error }  (a reply Telegram refused)
 //   GET  /health
 // Every POST needs the X-Api-Key header (MOVIE_AGENT_API_KEY).
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -11,7 +12,7 @@ import { closeDb, db } from '../../lib/db.ts';
 import { botConfig } from './config.ts';
 import { log } from './log.ts';
 import { startMonitor } from './monitor.ts';
-import { answerJob, handleUpdate, type Deps, type TgUpdate } from './handler.ts';
+import { answerJob, handleUpdate, undelivered, type Deps, type TgUpdate } from './handler.ts';
 
 const deps: Deps = {
   runAgent: (q) => runAgent(q, { quiet: true }),
@@ -61,6 +62,7 @@ const server = createServer(async (req, res) => {
       const jobId = (body as { job_id?: unknown }).job_id;
       return send(res, 200, typeof jobId === 'string' ? await answerJob(jobId, deps) : { actions: [] });
     }
+    if (req.url === '/undelivered') return send(res, 200, { result: await undelivered(body as Record<string, unknown>) });
     return send(res, 404, { error: 'not found' });
   } catch (e) {
     const status = (e as { status?: number }).status ?? 500;

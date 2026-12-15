@@ -182,6 +182,7 @@ services:
     volumes:
       - ./scripts/backup.sh:/scripts/backup.sh:ro
       - ./backups:/backups
+      - ./logs:/logs   # backup.status for the monitor
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -210,6 +211,7 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}   # outage alerts to the admin, independent of n8n
       NGROK_DOMAIN: ${NGROK_DOMAIN:-}
       BOT_LOG_DIR: /app/logs
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS}
       TZ: ${TZ}
     volumes:
       - ./logs:/app/logs

@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { RateLimitError } from '../lib/llm.ts';
 import { answerLanguage } from '../lib/language.ts';
 import { botConfig } from './config.ts';
-import { shouldTell, shouldTellTokens } from './alerts.ts';
+import { sendToAdmin, shouldTell, shouldTellTokens, telegramApi } from './alerts.ts';
 import { log, recentProblems } from './log.ts';
 import { classify } from './problems.ts';
 import * as store from './store.ts';
@@ -192,7 +192,7 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
 
   const t0 = Date.now();
   try {
-    const r = await queue.run(() => deps.runAgent(job.question));
+    const r = await queue.run(() => withDeadline(deps.runAgent(job.question), botConfig.answerTimeoutSec));
     const ms = Date.now() - t0;
     let cacheId: number | undefined;
     // Cache only answers that came from the database (a tool was used).
@@ -220,6 +220,39 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
     return { actions: failed('agent', e, job.chatId, job.tgId) };
   } finally {
     await store.release(job.tgId).catch(() => {}); // if it fails, the mark expires after busyTimeoutSec
+  }
+}
+
+/** The run itself cannot be cancelled, but the queue must move on. */
+async function withDeadline<T>(run: Promise<T>, sec: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Groq did not answer in ${sec} s`)), sec * 1000);
+  });
+  return Promise.race([run, deadline]).finally(() => clearTimeout(timer));
+}
+
+const plainText = (html: string) =>
+  html.replace(/<[^>]*>?/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+
+/** n8n reports a reply Telegram refused. Usually it is the formatting, so it is sent once more as plain text. */
+export async function undelivered(
+  r: { chat_id?: unknown; text?: unknown; error?: unknown }, send: typeof telegramApi = telegramApi, tellAdmin = sendToAdmin,
+): Promise<'resent' | 'blocked' | 'failed'> {
+  const error = String(r.error ?? 'unknown error');
+  if (/blocked by the user|user is deactivated/i.test(error)) {
+    log('INFO', 'delivery', `user ${r.chat_id} has blocked the bot`);
+    return 'blocked';
+  }
+  try {
+    await send('sendMessage', { chat_id: r.chat_id, text: plainText(String(r.text ?? '')) });
+    log('WARN', 'delivery', `reply to ${r.chat_id} refused (${error}); sent as plain text`);
+    return 'resent';
+  } catch (e) {
+    const detail = `reply to ${r.chat_id} not delivered: ${error}; plain text: ${(e as Error).message}`;
+    log('ERROR', 'delivery', detail);
+    if (shouldTell('delivery')) await tellAdmin(texts.servicesDown([{ id: 'delivery', detail }]));
+    return 'failed';
   }
 }
 

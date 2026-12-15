@@ -1,5 +1,8 @@
 // Watches every service the bot depends on and tells the admin when one goes down and when it is back.
 // It runs inside movie-agent, so it cannot report movie-agent itself (the n8n workflow does) or Docker being off.
+import { readFileSync, statSync } from 'node:fs';
+import { connect } from 'node:net';
+import { join } from 'node:path';
 import { env } from '../../lib/env.ts';
 import { db } from '../../lib/db.ts';
 import { config } from '../lib/llm.ts';
@@ -80,6 +83,30 @@ const groqModels = () =>
 /** webhookId of the trigger in n8n/workflows/movie-bot.json. */
 const TRIGGER_URL = 'http://n8n:5678/webhook/5f1c7b52-8b3c-4f4c-9d2a-6a1e2b3c4d01/webhook';
 
+/** Any reply to PING, even "login required", means Redis is serving. */
+const pingRedis = () => new Promise<void>((resolve, reject) => {
+  const socket = connect({ host: 'redis', port: 6379, timeout: TIMEOUT_MS });
+  const fail = (message: string) => { socket.destroy(); reject(new Error(message)); };
+  socket.on('connect', () => socket.write('PING\r\n'));
+  socket.on('data', () => { socket.destroy(); resolve(); });
+  socket.on('timeout', () => fail('no answer in 10 s'));
+  socket.on('error', (e: NodeJS.ErrnoException) => fail(e.code ?? e.message));
+});
+
+/** scripts/backup.sh writes "ok …" or "FAILED …" to this file after every run. */
+export function checkBackup(file: string, intervalSec: number, now = Date.now()): void {
+  let status: string;
+  let age: number;
+  try {
+    status = readFileSync(file, 'utf8').trim();
+    age = (now - statSync(file).mtimeMs) / 1000;
+  } catch {
+    throw new Error('no backup has finished yet');
+  }
+  if (!status.startsWith('ok')) throw new Error(status);
+  if (age > 2 * intervalSec) throw new Error(`the last backup is ${Math.round(age / 3600)} h old`);
+}
+
 interface WebhookInfo { url: string; pending_update_count: number; last_error_date?: number; last_error_message?: string }
 
 export function serviceChecks(): Check[] {
@@ -94,8 +121,9 @@ export function serviceChecks(): Check[] {
       },
     },
     { id: 'postgres', run: async () => { await db('support_app').query('SELECT 1'); } },
-    { id: 'n8n', run: async () => { await expectOk('http://n8n:5678/healthz'); } },
-    { id: 'n8n_worker', run: async () => { await expectOk('http://n8n-worker:5678/healthz'); } },
+    { id: 'redis', run: pingRedis },
+    { id: 'n8n', run: async () => { await expectOk('http://n8n:5678/healthz/readiness'); } },
+    { id: 'n8n_worker', run: async () => { await expectOk('http://n8n-worker:5678/healthz/readiness'); } },
     {
       id: 'trigger',
       every: 5,
@@ -115,6 +143,16 @@ export function serviceChecks(): Check[] {
       },
     },
     {
+      id: 'groq_model',
+      every: 5,
+      run: async () => {
+        const r = await groqModels().catch(() => undefined);
+        if (!r?.ok) return; // Groq being down or refusing the key has its own check
+        const { data } = (await r.json()) as { data: { id: string }[] };
+        if (!data.some((m) => m.id === config.groqModel)) throw new Error(`${config.groqModel} is not in Groq's list`);
+      },
+    },
+    {
       id: 'groq_key',
       every: 5,
       run: async () => {
@@ -123,8 +161,16 @@ export function serviceChecks(): Check[] {
       },
     },
   ];
+  const logDir = env.BOT_LOG_DIR;
+  if (logDir) {
+    checks.push({
+      id: 'backup', every: 5,
+      run: async () => checkBackup(join(logDir, 'backup.status'), Number(env.BACKUP_INTERVAL_SECONDS) || 86_400),
+    });
+  }
   const domain = env.NGROK_DOMAIN;
   if (domain) {
+    checks.push({ id: 'proxy', run: async () => { await get('http://webhook-proxy/'); } }); // 404 is its normal answer
     checks.push({
       id: 'tunnel', // ngrok's own local API: requests through the public address would use up the free quota
       run: async () => {

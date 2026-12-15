@@ -29,7 +29,7 @@
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json) }}",
-        "options": { "timeout": 20000 }
+        "options": { "timeout": 45000 }
       },
       "credentials": { "httpHeaderAuth": { "id": "movieagentkey001", "name": "movie-agent API key" } }
     },
@@ -160,6 +160,7 @@
     {
       "id": "7d0b6a0e-1d1c-4a51-9a39-000000000009",
       "name": "Send text",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [1700, 120],
@@ -173,6 +174,7 @@
     {
       "id": "7d0b6a0e-1d1c-4a51-9a39-000000000010",
       "name": "Ask admin to approve",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [1700, 260],
@@ -264,9 +266,29 @@
         "additionalFields": { "appendAttribution": false }
       },
       "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000016",
+      "name": "Report undelivered reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "http://movie-agent:8787/undelivered",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $('Route by kind').item.json.chat_id, text: $('Route by kind').item.json.text, error: $json.error?.description || $json.error?.message || $json.error }) }}",
+        "options": { "timeout": 30000 }
+      },
+      "credentials": { "httpHeaderAuth": { "id": "movieagentkey001", "name": "movie-agent API key" } }
     }
   ],
   "connections": {
+    "Send text": { "main": [[], [{ "node": "Report undelivered reply", "type": "main", "index": 0 }]] },
+    "Ask admin to approve": { "main": [[], [{ "node": "Report undelivered reply", "type": "main", "index": 0 }]] },
     "Telegram update": { "main": [[{ "node": "Rules: access, limits, cache", "type": "main", "index": 0 }]] },
     "Rules: access, limits, cache": {
       "main": [[
