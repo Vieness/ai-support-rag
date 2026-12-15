@@ -181,10 +181,12 @@ services:
       PGPASSWORD: ${POSTGRES_SUPERUSER_PASSWORD}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS}
       BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS}
+      BACKUP_COPY_DIR: ${BACKUP_COPY_DIR:-}
       TZ: ${TZ}
     volumes:
       - ./scripts/backup.sh:/scripts/backup.sh:ro
       - ./backups:/backups
+      - ${BACKUP_COPY_DIR:-./backups}:/backups-copy   # second copy, on another disk (.env)
       - ./logs:/logs   # backup.status for the monitor
     depends_on:
       postgres: { condition: service_healthy }
