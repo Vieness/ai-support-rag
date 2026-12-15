@@ -81,8 +81,11 @@ export async function reapply(tgId: number): Promise<Date | undefined> {
 export type Gate =
   | { ok: true }
   | { ok: false; reason: 'busy' | 'silent' }
-  | { ok: false; reason: 'too_soon' | 'hour_limit' | 'user_tokens'; until: Date }
-  | { ok: false; reason: 'global_tokens'; until: Date; source: 'budget' | 'groq' };
+  | { ok: false; reason: 'too_soon' | 'hour_limit' | 'user_tokens' | 'user_requests'; until: Date }
+  | { ok: false; reason: 'global_tokens'; until: Date; source: LimitSource };
+
+/** What ran out for everybody: the bot's own token budget, Groq's tokens or Groq's requests. */
+export type LimitSource = 'budget' | 'groq' | 'requests';
 
 /**
  * Checks every limit for one question and, when it passes, marks the user busy (one question at a time).
@@ -96,7 +99,7 @@ export async function acquire(tgId: number, { exempt = false } = {}): Promise<Ga
     if (u?.busy) return { ok: false, reason: 'busy' } as const;
 
     const { rows: [s] } = await c.query<{
-      last: Date | null; hour_count: number; hour_oldest: Date | null; user_tokens: number; global_tokens: number;
+      last: Date | null; hour_count: number; hour_oldest: Date | null; user_tokens: number; user_requests: number; global_tokens: number; groq_by: string | null;
       next_midnight: Date; last_refused: Date | null; groq_until: Date | null;
     }>(
       `SELECT (SELECT max(created_at) FROM movies.bot_requests WHERE tg_id = $1 AND ${COUNTED}) AS last,
@@ -106,18 +109,21 @@ export async function acquire(tgId: number, { exempt = false } = {}): Promise<Ga
                   AND created_at > now() - interval '1 hour') AS hour_oldest,
               (SELECT coalesce(sum(tokens_in + tokens_out), 0)::int FROM movies.bot_requests
                 WHERE tg_id = $1 AND created_at >= ${KYIV_MIDNIGHT}) AS user_tokens,
+              (SELECT coalesce(sum(model_calls), 0)::int FROM movies.bot_requests
+                WHERE tg_id = $1 AND created_at >= ${KYIV_MIDNIGHT}) AS user_requests,
               (SELECT coalesce(sum(tokens_in + tokens_out), 0)::int FROM movies.bot_requests
                 WHERE created_at >= ${KYIV_MIDNIGHT}) AS global_tokens,
               ${NEXT_KYIV_MIDNIGHT} AS next_midnight,
               (SELECT max(created_at) FROM movies.bot_requests WHERE tg_id = $1 AND outcome IN ('limited', 'budget')) AS last_refused,
-              (SELECT value::timestamptz FROM movies.bot_state WHERE key = 'groq_blocked_until') AS groq_until`,
+              (SELECT value::timestamptz FROM movies.bot_state WHERE key = 'groq_blocked_until') AS groq_until,
+              (SELECT value FROM movies.bot_state WHERE key = 'groq_blocked_by') AS groq_by`,
       [tgId]);
     if (!s) throw new Error('limits query returned no row');
     const now = Date.now();
     const plus = (d: Date, sec: number) => new Date(d.getTime() + sec * 1000);
 
     let gate: Gate | undefined;
-    if (s.groq_until && s.groq_until.getTime() > now) gate = { ok: false, reason: 'global_tokens', until: s.groq_until, source: 'groq' };
+    if (s.groq_until && s.groq_until.getTime() > now) gate = { ok: false, reason: 'global_tokens', until: s.groq_until, source: s.groq_by === 'requests' ? 'requests' : 'groq' };
     else if (s.global_tokens + botConfig.reserveTokens > botConfig.dailyTokens) {
       gate = { ok: false, reason: 'global_tokens', until: s.next_midnight, source: 'budget' };
     } else if (!exempt) {
@@ -127,6 +133,8 @@ export async function acquire(tgId: number, { exempt = false } = {}): Promise<Ga
         gate = { ok: false, reason: 'hour_limit', until: plus(s.hour_oldest, 3600) };
       } else if (s.user_tokens + botConfig.reserveTokens > botConfig.userDailyTokens) {
         gate = { ok: false, reason: 'user_tokens', until: s.next_midnight };
+      } else if (s.user_requests >= botConfig.userDailyRequests) {
+        gate = { ok: false, reason: 'user_requests', until: s.next_midnight };
       }
     }
     if (gate) {
@@ -144,21 +152,21 @@ export async function release(tgId: number): Promise<void> {
 }
 
 export async function logRequest(r: {
-  tgId: number; question: string; outcome: Outcome; answer?: string; tokensIn?: number; tokensOut?: number;
+  tgId: number; question: string; outcome: Outcome; answer?: string; tokensIn?: number; tokensOut?: number; modelCalls?: number;
   ms?: number; cacheId?: number; error?: string;
 }): Promise<void> {
   await pool().query(
-    `INSERT INTO movies.bot_requests (tg_id, question, answer, outcome, tokens_in, tokens_out, ms, cache_id, error)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    `INSERT INTO movies.bot_requests (tg_id, question, answer, outcome, tokens_in, tokens_out, ms, cache_id, error, model_calls)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
     [r.tgId, r.question, r.answer ?? null, r.outcome, r.tokensIn ?? 0, r.tokensOut ?? 0, r.ms ?? null, r.cacheId ?? null,
-      r.error?.slice(0, 1000) ?? null]);
-  log('INFO', 'request', `user ${r.tgId} ${r.outcome}, ${(r.tokensIn ?? 0) + (r.tokensOut ?? 0)} tokens, ${r.ms ?? 0} ms`);
+      r.error?.slice(0, 1000) ?? null, r.modelCalls ?? 0]);
+  log('INFO', 'request', `user ${r.tgId} ${r.outcome}, ${(r.tokensIn ?? 0) + (r.tokensOut ?? 0)} tokens, ${r.modelCalls ?? 0} model calls, ${r.ms ?? 0} ms`);
 }
 
-export async function setGroqBlockedUntil(until: Date): Promise<void> {
+export async function setGroqBlockedUntil(until: Date, by: 'groq' | 'requests'): Promise<void> {
   await pool().query(
-    `INSERT INTO movies.bot_state (key, value) VALUES ('groq_blocked_until', $1)
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [until.toISOString()]);
+    `INSERT INTO movies.bot_state (key, value) VALUES ('groq_blocked_until', $1), ('groq_blocked_by', $2)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [until.toISOString(), by]);
 }
 
 // ---------- conversation ----------
@@ -199,12 +207,13 @@ export async function historyItem(tgId: number, id: number): Promise<Turn | unde
   return rows[0];
 }
 
-export interface Usage { hourCount: number; userTokens: number; allTokens: number; resetsAt: Date }
+export interface Usage { hourCount: number; userTokens: number; userRequests: number; allTokens: number; resetsAt: Date }
 
 export async function usage(tgId: number): Promise<Usage> {
   const { rows } = await pool().query<Usage>(
     `SELECT count(*) FILTER (WHERE tg_id = $1 AND ${COUNTED} AND created_at > now() - interval '1 hour')::int AS "hourCount",
             coalesce(sum(tokens_in + tokens_out) FILTER (WHERE tg_id = $1 AND created_at >= ${KYIV_MIDNIGHT}), 0)::int AS "userTokens",
+            coalesce(sum(model_calls) FILTER (WHERE tg_id = $1 AND created_at >= ${KYIV_MIDNIGHT}), 0)::int AS "userRequests",
             coalesce(sum(tokens_in + tokens_out) FILTER (WHERE created_at >= ${KYIV_MIDNIGHT}), 0)::int AS "allTokens",
             ${NEXT_KYIV_MIDNIGHT} AS "resetsAt"
        FROM movies.bot_requests WHERE created_at > now() - interval '26 hours'`, [tgId]);
@@ -249,7 +258,22 @@ export async function filmsByGenre(genre: string, offset: number, limit: number)
  * "A Goofy Movie" next to "Mad Max" (both are road trips). A shared genre counts more the rarer it is; the weight
  * 0.3 was chosen by comparing 0-0.3 on ten well-known films.
  */
-export async function similarFilms(id: number, limit = 6): Promise<Film[]> {
+export function similarFilms(id: number, limit = 6): Promise<Film[]> {
+  // Compares with every indexed film (~0.5 s of work) and the answer never changes while the service runs: kept, so
+  // that pressing the button many times costs one query.
+  const key = `${id}:${limit}`;
+  let found = similar.get(key);
+  if (!found) {
+    if (similar.size >= 500) similar.delete(similar.keys().next().value!);
+    found = findSimilar(id, limit);
+    similar.set(key, found);
+    found.catch(() => similar.delete(key));
+  }
+  return found;
+}
+const similar = new Map<string, Promise<Film[]>>();
+
+async function findSimilar(id: number, limit: number): Promise<Film[]> {
   const { rows } = await pool().query<Film>(
     `WITH weight AS (
        SELECT genre, ln((SELECT count(*) FROM movies.films WHERE indexed_at IS NOT NULL)::float8 / count(*)) AS w
@@ -319,7 +343,7 @@ export async function saveCache(c: {
 // ---------- stats ----------
 
 export interface DayStats {
-  users: number; pending: number; requests: number; answered: number; cached: number; refused: number; errors: number; tokens: number;
+  users: number; pending: number; requests: number; answered: number; cached: number; refused: number; errors: number; tokens: number; modelCalls: number;
 }
 
 export async function todayStats(): Promise<DayStats> {
@@ -331,7 +355,8 @@ export async function todayStats(): Promise<DayStats> {
             count(*) FILTER (WHERE outcome = 'cached')::int AS cached,
             count(*) FILTER (WHERE outcome IN ('limited', 'budget'))::int AS refused,
             count(*) FILTER (WHERE outcome = 'error')::int AS errors,
-            coalesce(sum(tokens_in + tokens_out), 0)::int AS tokens
+            coalesce(sum(tokens_in + tokens_out), 0)::int AS tokens,
+            coalesce(sum(model_calls), 0)::int AS "modelCalls"
        FROM movies.bot_requests WHERE created_at >= ${KYIV_MIDNIGHT}`);
   return rows[0]!;
 }
