@@ -80,6 +80,16 @@ Rules:
   plus one sentence on why it matches.`;
 }
 
+/** Added only when there are earlier turns, so single questions (and their cached answers) are unaffected. */
+const CONVERSATION_RULES = `
+Conversation:
+- Earlier turns are given. If the question refers to them ("it", "this film", "how does it end?"), it is about the film
+  of the latest answer: call get_film with that title and year, with focus = what is asked now.
+- If the question describes or names another film, ignore the earlier turns.
+- If the user asks for another film than the one found, search again and do not repeat that film.
+- The database has only title, year, genres and plot. If asked for anything else (director, actors, rating), say that
+  the database does not have it.`;
+
 // ---------- tools ----------
 
 interface ToolOutcome { text: string; films: string[] }
@@ -129,16 +139,21 @@ async function runTool(name: string, args: ToolArgs): Promise<ToolOutcome> {
 
 // ---------- loop ----------
 
-function finalMessages(question: string, history: ChatMessage[], language: string): ChatMessage[] {
+function finalMessages(question: string, history: ChatMessage[], system: string, earlier: ChatMessage[]): ChatMessage[] {
   const results = history
     .filter((m) => m.role === 'tool')
     .map((m, i) => `--- result ${i + 1} ---\n${m.content}`)
     .join('\n\n');
   return [
-    { role: 'system', content: systemPrompt(language) },
+    { role: 'system', content: system },
+    ...earlier,
     { role: 'user', content: `${question}\n\nDatabase results:\n${results}\n\n${FINAL_NUDGE}` },
   ];
 }
+
+/** The model likes typographic spaces and hyphens ("Jurassic\u202fPark"): with them a title does not match its film. */
+export const plainSpaces = (s: string) => s
+  .replace(/[\u00a0\u2000-\u200a\u202f]/g, ' ').replace(/[\u2010\u2011]/g, '-').replace(/[\u00ad\u200b\u2060]/g, '');
 
 export interface AgentTrace {
   answer: string;
@@ -150,7 +165,11 @@ export interface AgentTrace {
   history: ChatMessage[];
 }
 
+/** What the agent is doing, for showing to the user. */
+export type AgentStep = { kind: 'start' | 'search' | 'check' } | { kind: 'film'; title: string } | { kind: 'wait'; sec: number };
+
 export interface AgentOptions {
+  onStep?: (step: AgentStep) => void;
   /** Previous turns of the conversation (system message excluded). */
   history?: ChatMessage[];
   quiet?: boolean;
@@ -162,30 +181,43 @@ export async function runAgent(question: string, opts: AgentOptions = {}): Promi
   const history: ChatMessage[] = [...(opts.history ?? []), { role: 'user', content: question }];
   const trace: AgentTrace = { answer: '', steps: 0, toolCalls: [], usage: { input: 0, output: 0, reasoning: 0 }, citedFilms: [], history };
   const seenFilms = new Set<string>();
+  const step = opts.onStep ?? (() => {});
+  const system = systemPrompt(answerLanguage(question)) + (opts.history?.length ? CONVERSATION_RULES : '');
+  const earlier = (opts.history ?? []).filter((m) => m.role === 'user' || (m.role === 'assistant' && m.content && !m.tool_calls));
 
   for (let round = 0; ; round++) {
     const mustAnswer = round >= MAX_TOOL_ROUNDS;
+    step({ kind: round === 0 ? 'start' : 'check' });
     // Out of rounds: Groq rejects a reply that is a tool call (HTTP 400) even with tool_choice 'none', and the model
     // keeps imitating the tool calls it sees. So the final step gets the tool results as plain text, no tool structure.
     const messages: ChatMessage[] = mustAnswer
-      ? finalMessages(question, history, answerLanguage(question))
-      : [{ role: 'system', content: systemPrompt(answerLanguage(question)) }, ...history];
+      ? finalMessages(question, history, system, earlier)
+      : [{ role: 'system', content: system }, ...history];
     const opts = {
       // First turn: a tool is required (no answers from memory).
       ...(!mustAnswer && { tools: TOOLS, toolChoice: round === 0 ? 'required' as const : 'auto' as const }),
       reasoningEffort: REASONING_EFFORT,
       maxTokens: MAX_ANSWER_TOKENS,
-      onRetry: (s: number) => log(`  … rate limit, waiting ${s}s`),
+      onRetry: (s: number) => {
+        log(`  … rate limit, waiting ${s}s`);
+        step({ kind: 'wait', sec: s });
+      },
     };
     let res;
     try {
       res = await chat(messages, opts);
     } catch (e) {
-      // Final step only: the model sometimes still emits a tool call, which Groq rejects (tool_use_failed).
+      // Final step: the model sometimes still emits a tool call, which Groq rejects (tool_use_failed).
       // Retry once with a plain-text demand; that has always been enough.
-      if (!mustAnswer || !/tool_use_failed/.test(String(e))) throw e;
-      log('  … model tried to call a tool on the final step, retrying');
-      res = await chat([...messages, { role: 'user', content: 'Reply with plain text only: no tool calls are possible now.' }], opts);
+      if (!/tool_use_failed/.test(String(e))) throw e;
+      if (mustAnswer) {
+        log('  … model tried to call a tool on the final step, retrying');
+        res = await chat([...messages, { role: 'user', content: 'Reply with plain text only: no tool calls are possible now.' }], opts);
+      } else if (round === 0) {
+        // The opposite: a tool is required, but there is nothing to look up ("who directed it?", "thanks").
+        log('  … model answered without a tool, retrying with tools optional');
+        res = await chat(messages, { ...opts, toolChoice: 'auto' });
+      } else throw e;
     }
     trace.steps++;
     trace.usage.input += res.usage.prompt_tokens;
@@ -195,7 +227,7 @@ export async function runAgent(question: string, opts: AgentOptions = {}): Promi
 
     const calls = res.message.tool_calls ?? [];
     if (!calls.length) {
-      trace.answer = (res.message.content ?? '').trim();
+      trace.answer = plainSpaces(res.message.content ?? '').trim();
       break;
     }
     for (const call of calls) {
@@ -205,6 +237,8 @@ export async function runAgent(question: string, opts: AgentOptions = {}): Promi
       } catch {
         args = {};
       }
+      const title = call.function.name === 'get_film' ? str(args.title) : undefined;
+      step(title ? { kind: 'film', title } : { kind: 'search' });
       const t0 = performance.now();
       const out = await runTool(call.function.name, args);
       const ms = Math.round(performance.now() - t0);
@@ -217,6 +251,6 @@ export async function runAgent(question: string, opts: AgentOptions = {}): Promi
   }
 
   const lower = trace.answer.toLowerCase();
-  trace.citedFilms = [...seenFilms].filter((t) => lower.includes(t.toLowerCase()));
+  trace.citedFilms = [...seenFilms].filter((t) => lower.includes(plainSpaces(t).toLowerCase()));
   return trace;
 }

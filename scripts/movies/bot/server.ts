@@ -12,10 +12,16 @@ import { closeDb, db } from '../../lib/db.ts';
 import { botConfig } from './config.ts';
 import { log } from './log.ts';
 import { startMonitor } from './monitor.ts';
+import { deliverScreens, registerCommands, statusLine } from './screens.ts';
 import { answerJob, handleUpdate, undelivered, type Deps, type TgUpdate } from './handler.ts';
 
 const deps: Deps = {
-  runAgent: (q) => runAgent(q, { quiet: true }),
+  statusLine,
+  runAgent: (q, earlier, onStep) => runAgent(q, {
+    quiet: true,
+    onStep,
+    history: earlier.flatMap((t) => [{ role: 'user' as const, content: t.question }, { role: 'assistant' as const, content: t.answer }]),
+  }),
   embed: embedOne,
   agentVersion: AGENT_VERSION,
 };
@@ -57,10 +63,10 @@ const server = createServer(async (req, res) => {
     if (req.method !== 'POST') return send(res, 404, { error: 'not found' });
     if (!authorized(req)) return send(res, 401, { error: 'unauthorized' });
     const body = await readJson(req);
-    if (req.url === '/telegram') return send(res, 200, await handleUpdate(body as TgUpdate, deps));
+    if (req.url === '/telegram') return send(res, 200, await deliverScreens(await handleUpdate(body as TgUpdate, deps)));
     if (req.url === '/ask') {
       const jobId = (body as { job_id?: unknown }).job_id;
-      return send(res, 200, typeof jobId === 'string' ? await answerJob(jobId, deps) : { actions: [] });
+      return send(res, 200, typeof jobId === 'string' ? await deliverScreens(await answerJob(jobId, deps)) : { actions: [] });
     }
     if (req.url === '/undelivered') return send(res, 200, { result: await undelivered(body as Record<string, unknown>) });
     return send(res, 404, { error: 'not found' });
@@ -78,6 +84,7 @@ server.listen(botConfig.port, () => {
   log('INFO', 'server', `movie-agent listening on :${botConfig.port} · agent ${AGENT_VERSION} · ` +
     `admin ${botConfig.adminId ? 'set' : 'NOT set (setup mode)'} · budget ${botConfig.dailyTokens} tokens/day`);
   startMonitor();
+  void registerCommands();
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

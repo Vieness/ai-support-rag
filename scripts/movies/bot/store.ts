@@ -161,24 +161,111 @@ export async function setGroqBlockedUntil(until: Date): Promise<void> {
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [until.toISOString()]);
 }
 
+// ---------- conversation ----------
+
+export interface Turn { question: string; answer: string }
+
+/** The user's recent questions with answers, oldest first. */
+export async function recentTurns(tgId: number): Promise<Turn[]> {
+  const { rows } = await pool().query<Turn>(
+    `SELECT r.question, left(r.answer, 600) AS answer
+       FROM movies.bot_requests r JOIN movies.bot_users u USING (tg_id)
+      WHERE r.tg_id = $1 AND r.outcome IN ('answered', 'cached') AND r.answer <> ''
+        AND r.created_at > now() - make_interval(mins => $2)
+        AND (u.context_since IS NULL OR r.created_at > u.context_since)
+      ORDER BY r.id DESC LIMIT $3`, [tgId, botConfig.memoryMinutes, botConfig.memoryTurns]);
+  return rows.reverse();
+}
+
+export async function forgetConversation(tgId: number): Promise<void> {
+  await pool().query('UPDATE movies.bot_users SET context_since = now() WHERE tg_id = $1', [tgId]);
+}
+
+/** The user's last different questions that got an answer, newest first. */
+export async function history(tgId: number, limit = 8): Promise<{ id: number; question: string }[]> {
+  const { rows } = await pool().query<{ id: number; question: string }>(
+    `SELECT id, question FROM (
+       SELECT DISTINCT ON (lower(question)) id::float8 AS id, question FROM movies.bot_requests
+        WHERE tg_id = $1 AND outcome IN ('answered', 'cached') AND answer <> '' ORDER BY lower(question), id DESC) q
+      ORDER BY id DESC LIMIT $2`, [tgId, limit]);
+  return rows;
+}
+
+/** One of the user's own questions: another user's id gives nothing. */
+export async function historyItem(tgId: number, id: number): Promise<Turn | undefined> {
+  if (!Number.isSafeInteger(id)) return undefined;
+  const { rows } = await pool().query<Turn>(
+    "SELECT question, answer FROM movies.bot_requests WHERE id = $2 AND tg_id = $1 AND answer <> ''", [tgId, id]);
+  return rows[0];
+}
+
+export interface Usage { hourCount: number; userTokens: number; allTokens: number; resetsAt: Date }
+
+export async function usage(tgId: number): Promise<Usage> {
+  const { rows } = await pool().query<Usage>(
+    `SELECT count(*) FILTER (WHERE tg_id = $1 AND ${COUNTED} AND created_at > now() - interval '1 hour')::int AS "hourCount",
+            coalesce(sum(tokens_in + tokens_out) FILTER (WHERE tg_id = $1 AND created_at >= ${KYIV_MIDNIGHT}), 0)::int AS "userTokens",
+            coalesce(sum(tokens_in + tokens_out) FILTER (WHERE created_at >= ${KYIV_MIDNIGHT}), 0)::int AS "allTokens",
+            ${NEXT_KYIV_MIDNIGHT} AS "resetsAt"
+       FROM movies.bot_requests WHERE created_at > now() - interval '26 hours'`, [tgId]);
+  return rows[0]!;
+}
+
+// ---------- films for the menu ----------
+// Only indexed ones: the agent can answer questions about them.
+
+export interface Film {
+  id: number; title: string; release_year: number | null; genres: string[]; runtime_min: number | null; source_url: string;
+  /** The beginning only. */
+  plot: string;
+}
+const FILM = 'id, title, release_year, genres, runtime_min::float8 AS runtime_min, source_url, left(plot, 1600) AS plot';
+
+export async function filmById(id: number): Promise<Film | undefined> {
+  if (!Number.isInteger(id) || id <= 0 || id > 2 ** 31 - 1) return undefined;
+  const { rows } = await pool().query<Film>(`SELECT ${FILM} FROM movies.films WHERE id = $1 AND indexed_at IS NOT NULL`, [id]);
+  return rows[0];
+}
+
+export async function filmsNamed(titles: string[]): Promise<Film[]> {
+  if (!titles.length) return [];
+  const { rows } = await pool().query<Film>(
+    `SELECT ${FILM} FROM movies.films WHERE title = ANY($1) AND indexed_at IS NOT NULL ORDER BY array_position($1, title), release_year`, [titles]);
+  return rows;
+}
+
+export async function filmsByGenre(genre: string, offset: number, limit: number): Promise<{ films: Film[]; total: number }> {
+  const where = 'genres @> ARRAY[$1]::text[] AND indexed_at IS NOT NULL';
+  const { rows: [n] } = await pool().query<{ total: number }>(`SELECT count(*)::int AS total FROM movies.films WHERE ${where}`, [genre]);
+  const { rows } = await pool().query<Film>(
+    `SELECT ${FILM} FROM movies.films WHERE ${where} ORDER BY revenue DESC NULLS LAST, id OFFSET $2 LIMIT $3`, [genre, offset, limit]);
+  return { films: rows, total: n!.total };
+}
+
+export async function randomFilm(): Promise<Film | undefined> {
+  const { rows } = await pool().query<Film>(
+    `SELECT ${FILM} FROM movies.films WHERE id = (SELECT id FROM movies.films WHERE indexed_at IS NOT NULL ORDER BY random() LIMIT 1)`);
+  return rows[0];
+}
+
 // ---------- cache ----------
 
 /** Same question regardless of case, spacing and punctuation. */
 export const normalizeQuestion = (q: string) =>
   q.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
-export interface CacheHit { id: number; answer: string; distance: number }
+export interface CacheHit { id: number; answer: string; films: string[]; distance: number }
 
 export async function findCached(
   version: string, language: string, norm: string, embedding: number[] | undefined,
 ): Promise<CacheHit | undefined> {
   const exact = await pool().query<CacheHit>(
-    `SELECT id::float8 AS id, answer, 0::float8 AS distance FROM movies.answer_cache
+    `SELECT id::float8 AS id, answer, films, 0::float8 AS distance FROM movies.answer_cache
       WHERE agent_version = $1 AND language = $2 AND question_norm = $3`, [version, language, norm]);
   if (exact.rows[0]) return exact.rows[0];
   if (!embedding) return undefined;
   const near = await pool().query<CacheHit>(
-    `SELECT id::float8 AS id, answer, (embedding <=> $3::vector)::float8 AS distance FROM movies.answer_cache
+    `SELECT id::float8 AS id, answer, films, (embedding <=> $3::vector)::float8 AS distance FROM movies.answer_cache
       WHERE agent_version = $1 AND language = $2 ORDER BY embedding <=> $3::vector LIMIT 1`,
     [version, language, toVectorLiteral(embedding)]);
   const hit = near.rows[0];
@@ -203,10 +290,12 @@ export async function saveCache(c: {
 
 // ---------- stats ----------
 
-export async function todayStats(): Promise<{
+export interface DayStats {
   users: number; pending: number; requests: number; answered: number; cached: number; refused: number; errors: number; tokens: number;
-}> {
-  const { rows } = await pool().query(
+}
+
+export async function todayStats(): Promise<DayStats> {
+  const { rows } = await pool().query<DayStats>(
     `SELECT (SELECT count(*)::int FROM movies.bot_users WHERE status = 'approved') AS users,
             (SELECT count(*)::int FROM movies.bot_users WHERE status = 'pending') AS pending,
             count(*)::int AS requests,
@@ -216,6 +305,6 @@ export async function todayStats(): Promise<{
             count(*) FILTER (WHERE outcome = 'error')::int AS errors,
             coalesce(sum(tokens_in + tokens_out), 0)::int AS tokens
        FROM movies.bot_requests WHERE created_at >= ${KYIV_MIDNIGHT}`);
-  return rows[0];
+  return rows[0]!;
 }
 

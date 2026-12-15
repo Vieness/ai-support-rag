@@ -22,6 +22,9 @@ export const botConfig = {
   minIntervalSec: 15,
   perHour: 10,
   maxQuestionChars: 300,
+  /** Conversation memory: this many last questions with answers, not older than this. Each costs ~150 tokens per step. */
+  memoryTurns: 3,
+  memoryMinutes: 30,
   /** Questions waiting for the agent; beyond this the bot says it is busy. */
   maxQueue: 5,
   /** One agent run, waiting for Groq's per-minute limit included. It frees the queue; n8n itself waits 300 s. */

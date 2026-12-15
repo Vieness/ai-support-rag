@@ -4,11 +4,14 @@
 // A question that passes every check is not answered right away: the reply carries a job id, n8n shows
 // "typing…" and then calls /ask with that id. Everything else is answered immediately.
 import { randomUUID } from 'node:crypto';
+import type { AgentStep } from '../agent-core.ts';
 import { RateLimitError } from '../lib/llm.ts';
 import { answerLanguage } from '../lib/language.ts';
 import { botConfig } from './config.ts';
+import { dependsOnContext } from './context.ts';
 import { sendToAdmin, shouldTell, shouldTellTokens, telegramApi } from './alerts.ts';
-import { log, recentProblems } from './log.ts';
+import { log } from './log.ts';
+import { answerButtons, buttonQuestion, commandSection, render, type Button, type Screen, type Viewer } from './menu.ts';
 import { classify } from './problems.ts';
 import * as store from './store.ts';
 import { answerToHtml, escapeHtml, texts } from './texts.ts';
@@ -17,6 +20,8 @@ import { answerToHtml, escapeHtml, texts } from './texts.ts';
 
 export type Action =
   | { kind: 'text'; chat_id: number; text: string }
+  /** With buttons; executed by screens.ts, not n8n. `message_id`: redraw that message. */
+  | { kind: 'screen'; chat_id: number; text: string; rows: Button[][]; message_id?: number }
   | { kind: 'approval'; chat_id: number; text: string; approve_data: string; deny_data: string }
   | { kind: 'answer_callback'; callback_query_id: string; text: string }
   | { kind: 'edit'; chat_id: number; message_id: number; text: string };
@@ -42,17 +47,27 @@ export interface AgentResult {
   citedFilms: string[];
 }
 
+export type Progress = AgentStep | { kind: 'queue' };
+/** A temporary message that shows what is happening until the answer comes. */
+export interface StatusLine { show: (text: string) => void; stop: () => Promise<void> }
+
 export interface Deps {
-  runAgent: (question: string) => Promise<AgentResult>;
+  runAgent: (question: string, earlier: store.Turn[], onStep: (step: AgentStep) => void) => Promise<AgentResult>;
+  statusLine?: (chatId: number) => StatusLine;
   embed: (text: string) => Promise<number[]>;
   agentVersion: string;
 }
 
-interface Job { tgId: number; chatId: number; question: string; norm: string; language: string; embedding: number[]; created: number }
+interface Job { tgId: number; chatId: number; question: string; norm: string; language: string; embedding: number[]; earlier: store.Turn[]; cacheable: boolean; created: number }
 const jobs = new Map<string, Job>();
 const JOB_TTL_MS = 10 * 60_000;
 
 const text = (chat_id: number, t: string): Action => ({ kind: 'text', chat_id, text: t });
+const screen = (chat_id: number, s: Screen, message_id?: number): Action =>
+  ({ kind: 'screen', chat_id, ...s, ...(message_id !== undefined && { message_id }) });
+/** The first message of a user who has just been given access. */
+const welcome = async (tgId: number): Promise<Action> =>
+  screen(tgId, { ...(await render('menu', { tgId, isAdmin: false })), text: texts.approved });
 const fullName = (u: TgUser) => [u.first_name, u.last_name].filter(Boolean).join(' ') || u.username || String(u.id);
 
 /** Logs the failure and builds the replies: the user learns which service is down, the admin also why and what to do. */
@@ -90,7 +105,7 @@ export async function handleUpdate(update: TgUpdate, deps: Deps): Promise<Update
 }
 
 async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult> {
-  if (update.callback_query) return { actions: await handleCallback(update.callback_query) };
+  if (update.callback_query) return handleCallback(update.callback_query, deps);
   const msg = update.message;
   // Private chats with a real person only: groups, channels and other bots are ignored without a word.
   if (!msg?.from || msg.from.is_bot || msg.chat.type !== 'private') return { actions: [] };
@@ -133,19 +148,30 @@ async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult
 
   const question = (msg.text ?? '').trim();
   if (!question) return { actions: [text(chatId, texts.textOnly)] };
-  if (/^\/(start|help)\b/.test(question)) return { actions: [text(chatId, texts.help)] };
-  if (question.startsWith('/')) {
-    if (!isAdmin) return { actions: [text(chatId, texts.help)] };
-    const { reply, approved } = await adminCommand(question, from.id);
-    return { actions: [text(chatId, reply), ...(approved ? [text(approved, texts.approved)] : [])] };
+  const viewer: Viewer = { tgId: from.id, isAdmin };
+  if (/^\/start\b/.test(question)) {
+    await store.forgetConversation(from.id);
+    return { actions: [screen(chatId, await render('menu', viewer))] };
   }
-  if (question.length > botConfig.maxQuestionChars) return { actions: [text(chatId, texts.tooLong)] };
+  const section = commandSection(question, viewer);
+  if (section) return { actions: [screen(chatId, await render(section, viewer))] };
+  if (question.startsWith('/')) {
+    if (!isAdmin) return { actions: [screen(chatId, await render('help', viewer))] };
+    const { reply, approved } = await adminCommand(question, from.id);
+    return { actions: [text(chatId, reply), ...(approved ? [await welcome(approved)] : [])] };
+  }
+  return askAgent(question, chatId, viewer, deps);
+}
 
-  const gate = await store.acquire(from.id, { exempt: isAdmin });
+/** Limits, cache, then the queue. `question` was typed or comes from a button. */
+async function askAgent(question: string, chatId: number, { tgId, isAdmin }: Viewer, deps: Deps): Promise<UpdateResult> {
+  if (question.length > botConfig.maxQuestionChars) return { actions: [text(chatId, texts.tooLong(question.length))] };
+
+  const gate = await store.acquire(tgId, { exempt: isAdmin });
   if (!gate.ok) {
     if (!('until' in gate)) return { actions: gate.reason === 'busy' ? [text(chatId, texts.busy)] : [] };
-    await store.logRequest({ tgId: from.id, question, outcome: gate.reason.endsWith('tokens') ? 'budget' : 'limited' });
-    if (gate.reason === 'global_tokens') return { actions: outOfTokens(chatId, from.id, gate.until, gate.source) };
+    await store.logRequest({ tgId, question, outcome: gate.reason.endsWith('tokens') ? 'budget' : 'limited' });
+    if (gate.reason === 'global_tokens') return { actions: outOfTokens(chatId, tgId, gate.until, gate.source) };
     const reply = { too_soon: texts.tooSoon, hour_limit: texts.hourLimit, user_tokens: texts.userTokens }[gate.reason];
     return { actions: [text(chatId, reply(gate.until))] };
   }
@@ -158,29 +184,41 @@ async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult
     try {
       embedding = await deps.embed(question);
     } catch (e) {
-      await store.logRequest({ tgId: from.id, question, outcome: 'error', error: (e as Error).message });
-      await store.release(from.id);
-      return { actions: failed('embedding', e, chatId, from.id) };
+      await store.logRequest({ tgId, question, outcome: 'error', error: (e as Error).message });
+      await store.release(tgId);
+      return { actions: failed('embedding', e, chatId, tgId) };
     }
-    const hit = await store.findCached(deps.agentVersion, language, norm, embedding);
+    // With no earlier questions there is nothing to depend on: the agent sees exactly the cached words.
+    const earlier = await store.recentTurns(tgId);
+    const independent = !earlier.length || !dependsOnContext(question);
+    const hit = independent ? await store.findCached(deps.agentVersion, language, norm, embedding) : undefined;
     if (hit) {
       await store.touchCache(hit.id);
-      await store.logRequest({ tgId: from.id, question, outcome: 'cached', answer: hit.answer, cacheId: hit.id, ms: 0 });
-      await store.release(from.id);
-      return { actions: [text(chatId, answerToHtml(hit.answer))] };
+      await store.logRequest({ tgId, question, outcome: 'cached', answer: hit.answer, cacheId: hit.id, ms: 0 });
+      await store.release(tgId);
+      return { actions: [await answerScreen(chatId, hit.answer, hit.films)] };
     }
     // Accepted questions not yet picked up by /ask count too, or many users could pass at once.
     if (queue.size() + jobs.size >= botConfig.maxQueue) {
-      await store.release(from.id);
+      await store.release(tgId);
       return { actions: [text(chatId, texts.queueFull)] };
     }
     const id = randomUUID();
-    jobs.set(id, { tgId: from.id, chatId, question, norm, language, embedding, created: Date.now() });
+    jobs.set(id, { tgId, chatId, question, norm, language, embedding, earlier, cacheable: !earlier.length, created: Date.now() });
     return { actions: [], job: { id, chat_id: chatId } };
   } catch (e) {
-    await store.release(from.id).catch(() => {});
+    await store.release(tgId).catch(() => {});
     throw e;
   }
+}
+
+/** The buttons are an extra: without them the answer must still arrive. */
+async function answerScreen(chatId: number, answer: string, films: string[]): Promise<Action> {
+  const rows = await answerButtons(answer, films).catch((e: Error) => {
+    log('WARN', 'menu', `answer sent without buttons: ${e.message}`);
+    return [];
+  });
+  return screen(chatId, { text: answerToHtml(answer), rows });
 }
 
 /** Runs a queued question through the agent (one at a time) and returns the reply. */
@@ -191,12 +229,15 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
   jobs.delete(jobId);
 
   const t0 = Date.now();
+  const status = deps.statusLine?.(job.chatId);
+  const progress = (p: Progress) => status?.show(texts.progress(p));
   try {
-    const r = await queue.run(() => withDeadline(deps.runAgent(job.question), botConfig.answerTimeoutSec));
+    if (queue.size()) progress({ kind: 'queue' });
+    const r = await queue.run(() => withDeadline(deps.runAgent(job.question, job.earlier, progress), botConfig.answerTimeoutSec));
     const ms = Date.now() - t0;
     let cacheId: number | undefined;
-    // Cache only answers that came from the database (a tool was used).
-    if (r.answer && r.toolCalls.length) {
+    // Cache only answers that came from the database (a tool was used) and owe nothing to a conversation.
+    if (r.answer && r.toolCalls.length && job.cacheable) {
       cacheId = await store.saveCache({
         version: deps.agentVersion, language: job.language, norm: job.norm, embedding: job.embedding, answer: r.answer, films: r.citedFilms,
       });
@@ -206,7 +247,7 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
       tgId: job.tgId, question: job.question, outcome: 'answered', answer: r.answer,
       tokensIn: r.usage.input, tokensOut: r.usage.output, ms, cacheId,
     });
-    return { actions: [text(job.chatId, answerToHtml(r.answer))] };
+    return { actions: [await answerScreen(job.chatId, r.answer, r.citedFilms)] };
   } catch (e) {
     const ms = Date.now() - t0;
     if (e instanceof RateLimitError) {
@@ -219,6 +260,7 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
     await store.logRequest({ tgId: job.tgId, question: job.question, outcome: 'error', ms, error: (e as Error).message }).catch(() => {});
     return { actions: failed('agent', e, job.chatId, job.tgId) };
   } finally {
+    await status?.stop(); // before the answer is sent, or the status could appear after it
     await store.release(job.tgId).catch(() => {}); // if it fails, the mark expires after busyTimeoutSec
   }
 }
@@ -256,8 +298,30 @@ export async function undelivered(
   }
 }
 
-async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>): Promise<Action[]> {
-  if (cb.from.id !== botConfig.adminId) return [{ kind: 'answer_callback', callback_query_id: cb.id, text: texts.notAllowed }];
+async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>, deps: Deps): Promise<UpdateResult> {
+  const toast = (t: string): Action => ({ kind: 'answer_callback', callback_query_id: cb.id, text: t });
+  const isAdmin = cb.from.id === botConfig.adminId;
+  const [kind, name = '', ...args] = (cb.data ?? '').split(':');
+  if (kind === 'm' || kind === 'n' || kind === 'q') {
+    // Access is checked on every press: buttons stay in the chat after a ban.
+    if (!isAdmin && (await store.getUser(cb.from.id))?.status !== 'approved') return { actions: [toast(texts.noAccess)] };
+    if (cb.message?.chat.type !== 'private') return { actions: [toast('')] };
+    const chatId = cb.message.chat.id;
+    const viewer: Viewer = { tgId: cb.from.id, isAdmin };
+    if (kind === 'q') {
+      const question = await buttonQuestion(name, Number(args[0]));
+      if (!question) return { actions: [toast(texts.oldButton)] };
+      const result = await askAgent(question, chatId, viewer, deps);
+      return { ...result, actions: [toast(result.job ? texts.thinking : ''), ...result.actions] };
+    }
+    return { actions: [toast(''), screen(chatId, await render(name, viewer, args), kind === 'm' ? cb.message.message_id : undefined)] };
+  }
+  if (!isAdmin) return { actions: [toast(texts.notAllowed)] };
+  return { actions: await decide(cb) };
+}
+
+/** The admin pressed "approve" or "deny" under a request for access. */
+async function decide(cb: NonNullable<TgUpdate['callback_query']>): Promise<Action[]> {
   const m = cb.data?.match(/^(approve|deny):(\d+)$/);
   if (!m) return [{ kind: 'answer_callback', callback_query_id: cb.id, text: '' }];
   const approve = m[1] === 'approve';
@@ -269,7 +333,7 @@ async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>): Prom
   if (cb.message?.text) {
     actions.push({ kind: 'edit', chat_id: cb.message.chat.id, message_id: cb.message.message_id, text: texts.decided(escapeHtml(cb.message.text), verdict + undo) });
   }
-  if (user) actions.push(text(target, approve ? texts.approved : texts.denied));
+  if (user) actions.push(approve ? await welcome(target) : text(target, texts.denied));
   return actions;
 }
 
@@ -277,20 +341,6 @@ async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>): Prom
 async function adminCommand(cmd: string, adminId: number): Promise<{ reply: string; approved?: number }> {
   // "/approve_123" is the tappable form of "/approve 123": Telegram makes a link of a command without spaces.
   const [name, arg] = cmd.split(/[\s_]+/);
-  if (name === '/users') return { reply: texts.userList(await store.listUsers(), adminId) };
-  if (name === '/stats') {
-    const s = await store.todayStats();
-    const left = Math.max(0, botConfig.dailyTokens - s.tokens);
-    const asked = s.answered + s.cached;
-    return { reply: [
-      '<b>Сьогодні</b>',
-      `Користувачів зі доступом: ${s.users}, заявок у черзі: ${s.pending}`,
-      `Питань: ${s.requests} (відповідей агента ${s.answered}, з кешу ${s.cached}, відмов ${s.refused}, помилок ${s.errors})`,
-      `Кеш: ${asked ? Math.round((100 * s.cached) / asked) : 0}% відповідей`,
-      `Токени: ${s.tokens.toLocaleString('uk-UA')} з ${botConfig.dailyTokens.toLocaleString('uk-UA')} (лишилось ${left.toLocaleString('uk-UA')})`,
-    ].join('\n') };
-  }
-  if (name === '/errors') return { reply: texts.errorList(recentProblems()) };
   const status = ({ '/ban': 'banned', '/unban': 'approved', '/approve': 'approved' } as const)[name as '/ban' | '/unban' | '/approve'];
   const target = Number(arg);
   if (!status || !Number.isInteger(target) || target <= 0) return { reply: texts.adminOnlyCommands };
