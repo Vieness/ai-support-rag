@@ -1,7 +1,8 @@
 // What the bot says. Replies are sent with parse_mode HTML, so dynamic text must go through escapeHtml.
 import { botConfig } from './config.ts';
 import { maskSecrets } from './log.ts';
-import type { BotUser } from './store.ts';
+import type { BotUser, DayStats, Usage } from './store.ts';
+import type { Progress } from './handler.ts';
 import { CAUSED_BY, PROBLEMS, type ProblemId } from './problems.ts';
 
 export const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -49,13 +50,34 @@ export const texts = {
   denied: `На жаль, заявку на доступ відхилено. Подати нову можна через ${botConfig.reapplyHours} год: надішліть /start.`,
   deniedUntil: (at: Date) => `Заявку відхилено. Подати нову можна ${availableAt(at)}: надішліть /start.`,
   decided: (text: string, verdict: string) => `${text}\n\n${verdict}`,
+  /** What the agent is doing right now. Sent as plain text. */
+  progress: (p: Progress) => {
+    switch (p.kind) {
+      case 'queue': return '⏳ Чекаю своєї черги…';
+      case 'start': return '🤔 Думаю, де шукати…';
+      case 'search': return '🔎 Шукаю в базі фільмів…';
+      case 'film': return `📖 Читаю сюжет «${p.title.slice(0, 80)}»…`;
+      case 'check': return '🧐 Перевіряю знайдене…';
+      case 'wait': return `⏳ Модель перевантажена, чекаю ще ${duration(p.sec)}…`;
+    }
+  },
+  menu:
+    '🎬 <b>Бот-агент по фільмах</b>\n\n' +
+    'Опишіть сюжет або назвіть фільм звичайним повідомленням, наприклад: <i>фільм, де злодії крадуть ідеї через сни</i>.\n\n' +
+    'Або оберіть розділ:',
+  noAccess: 'Доступ до бота не відкрито.',
+  oldButton: 'Ця кнопка вже не діє.',
+  thinking: 'Шукаю відповідь…',
   help:
     'Напишіть питання про фільм, наприклад:\n' +
     '• <i>фільм, де злодії крадуть ідеї через сни</i>\n' +
     '• <i>чим закінчується Titanic?</i>\n' +
     '• <i>хто головний лиходій у Spider-Man 2?</i>\n\n' +
+    'Можна уточнювати: після відповіді спитайте <i>«а чим закінчується?»</i>. Нова розмова: /new, усі розділи: /menu\n\n' +
     `У базі сюжети фільмів до 2012 року. Ліміти: одне питання на ${botConfig.minIntervalSec} с, ${botConfig.perHour} на годину.`,
-  tooLong: `Питання задовге: до ${botConfig.maxQuestionChars} символів, будь ласка.`,
+  newConversation: 'Почнімо спочатку: попередні питання я забув. Який фільм шукаємо?',
+  tooLong: (length: number) =>
+    `Питання задовге: ${length} символів, а можна до ${botConfig.maxQuestionChars}. Залиште найважливіше: сюжет, героїв, місце.`,
   textOnly: 'Я розумію лише текстові повідомлення.',
   busy: 'Я ще відповідаю на ваше попереднє питання, зачекайте трохи.',
   queueFull: 'Агент зараз зайнятий іншими питаннями. Спробуйте через хвилину.',
@@ -78,6 +100,27 @@ export const texts = {
     `🟢 Знову працює: ${up.map(({ id, sec }) => `${escapeHtml(PROBLEMS[id].name)} (простій ${duration(sec)})`).join(', ')}`,
   tokensReport: (until: Date, source: 'budget' | 'groq') =>
     `🟡 <b>Токени закінчились</b>: ${source === 'budget' ? 'використано денний бюджет бота' : 'вичерпано ліміт Groq'}.\nАгент знову буде доступний ${availableAt(until)}.`,
+  usage: (u: Usage, isAdmin: boolean) => {
+    const left = (used: number, max: number) => `${Math.max(0, max - used).toLocaleString('uk-UA')} з ${max.toLocaleString('uk-UA')}`;
+    return [
+      '<b>Ліміти</b>',
+      isAdmin ? 'Ви адмін: особисті ліміти не діють.' : `Питань лишилось на цю годину: ${left(u.hourCount, botConfig.perHour)}`,
+      isAdmin ? '' : `Ваших токенів на сьогодні: ${left(u.userTokens, botConfig.userDailyTokens)}`,
+      `Токенів на всіх сьогодні: ${left(u.allTokens, botConfig.dailyTokens)}`,
+      `\nТокени оновляться ${availableAt(u.resetsAt)}. Меню й повторні питання їх не витрачають.`,
+    ].filter(Boolean).join('\n');
+  },
+  stats: (s: DayStats) => {
+    const asked = s.answered + s.cached;
+    const left = Math.max(0, botConfig.dailyTokens - s.tokens);
+    return [
+      '<b>Сьогодні</b>',
+      `Користувачів із доступом: ${s.users}, заявок у черзі: ${s.pending}`,
+      `Питань: ${s.requests} (відповідей агента ${s.answered}, з кешу ${s.cached}, відмов ${s.refused}, помилок ${s.errors})`,
+      `Кеш: ${asked ? Math.round((100 * s.cached) / asked) : 0}% відповідей`,
+      `Токени: ${s.tokens.toLocaleString('uk-UA')} з ${botConfig.dailyTokens.toLocaleString('uk-UA')} (лишилось ${left.toLocaleString('uk-UA')})`,
+    ].join('\n');
+  },
   /** Every user with the commands that change their access, as tappable links. */
   userList: (users: BotUser[], adminId: number) => {
     const status = { approved: '✅ має доступ', pending: '⏳ чекає на рішення', denied: '❌ відмовлено', banned: '⛔ заблоковано' };
