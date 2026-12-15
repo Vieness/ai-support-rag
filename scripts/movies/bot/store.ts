@@ -56,7 +56,7 @@ export async function markReminded(tgId: number): Promise<void> {
 }
 
 /** Latest users first, for the admin's /users. */
-export async function listUsers(limit = 30): Promise<BotUser[]> {
+export async function listUsers(limit = 20): Promise<BotUser[]> {
   const { rows } = await pool().query<BotUser>(
     `SELECT tg_id::float8 AS tg_id, username, first_name, status, reminded FROM movies.bot_users
       ORDER BY (status = 'pending') DESC, created_at DESC LIMIT $1`, [limit]);
