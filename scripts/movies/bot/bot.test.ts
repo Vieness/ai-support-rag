@@ -12,6 +12,7 @@ const BOB = 990_000_000_003;
 process.env.ADMIN_TELEGRAM_ID = String(ADMIN);
 process.env.BOT_DAILY_TOKENS = '150000';
 process.env.BOT_USER_DAILY_TOKENS = '30000';
+process.env.BOT_UPDATES_PER_MINUTE = '300'; // the menu test presses every button
 process.env.BOT_LOG_DIR = mkdtempSync(join(tmpdir(), 'bot-log-'));
 
 const { db, closeDb } = await import('../../lib/db.ts');
@@ -22,6 +23,7 @@ const { recentProblems } = await import('./log.ts');
 const { checkBackup, createMonitor } = await import('./monitor.ts');
 const { plainSpaces } = await import('../agent-core.ts');
 const { deliverScreens, statusLine } = await import('./screens.ts');
+const { createLimiter } = await import('./flood.ts');
 const { dependsOnContext } = await import('./context.ts');
 const { answerToHtml, availableAt, duration, texts } = await import('./texts.ts');
 type Deps = import('./handler.ts').Deps;
@@ -65,7 +67,7 @@ const press = (from: number, data: string) => ({
 async function cleanup(): Promise<void> {
   await owner().query('DELETE FROM movies.bot_users WHERE tg_id BETWEEN 990000000001 AND 990000000099');
   await owner().query("DELETE FROM movies.answer_cache WHERE agent_version LIKE 'test-%'");
-  await owner().query("DELETE FROM movies.bot_state WHERE key = 'groq_blocked_until'");
+  await owner().query("DELETE FROM movies.bot_state WHERE key LIKE 'groq_blocked%'");
 }
 /** Moves a user's history back in time, as if the questions were asked earlier. */
 const age = (tgId: number, interval: string) =>
@@ -157,7 +159,7 @@ describe('questions, limits, cache', () => {
     await owner().query('DELETE FROM movies.bot_requests WHERE tg_id = $1', [ALICE]);
     await owner().query('UPDATE movies.bot_users SET busy_since = NULL WHERE tg_id = $1', [ALICE]);
     await owner().query("DELETE FROM movies.answer_cache WHERE agent_version LIKE 'test-%'");
-    await owner().query("DELETE FROM movies.bot_state WHERE key = 'groq_blocked_until'");
+    await owner().query("DELETE FROM movies.bot_state WHERE key LIKE 'groq_blocked%'");
     agentCalls = 0;
   });
 
@@ -254,6 +256,49 @@ describe('questions, limits, cache', () => {
     }
   });
 
+  test("Groq's daily limit of requests: the user and the admin are told, the log says the limit was reached", async () => {
+    const usual = agentImpl;
+    agentImpl = async () => { throw new RateLimitError(864, 'Rate limit reached on requests per day (RPD): Limit 100, Used 100'); };
+    try {
+      const asked = await handleUpdate(msg(ALICE, 'питання'), deps);
+      const r = await answerJob(asked.job!.id, deps);
+      const to = (id: number) => r.actions.filter((a) => 'chat_id' in a && a.chat_id === id).map((a) => ('text' in a ? a.text : '')).join();
+      assert.match(to(ALICE), /ліміт запитів до моделі вичерпано.*через 4[34] хв/); // three requests, 864 s each
+      assert.match(to(ADMIN), /Ліміт запитів Groq на добу вичерпано/);
+      assert.ok(recentProblems(5).some((l) => /LIMIT REACHED: Groq requests per day/.test(l)));
+      await age(ALICE, '1 minute');
+      const next = await handleUpdate(msg(ALICE, 'інше питання'), deps);
+      assert.ok(!next.job);
+      assert.equal(next.actions.length, 1, 'the admin is told once');
+      assert.match((next.actions[0] as { text: string }).text, /ліміт запитів/);
+    } finally { agentImpl = usual; }
+  });
+
+  test('few requests left: the admin is warned once', async () => {
+    const low: Deps = { ...deps, quota: () => ({ left: 18, limit: 100 }) };
+    const run = async (q: string, d: Deps) => {
+      const asked = await handleUpdate(msg(ALICE, q), d);
+      const r = await answerJob(asked.job!.id, d);
+      await age(ALICE, '1 minute');
+      return r.actions.filter((a) => 'chat_id' in a && a.chat_id === ADMIN).map((a) => ('text' in a ? a.text : ''));
+    };
+    assert.deepEqual(await run('раз', { ...deps, quota: () => ({ left: 60, limit: 100 }) }), []);
+    assert.match((await run('два', low)).join(), /лишилось 18 з 100/);
+    assert.deepEqual(await run('три', low), []);
+  });
+
+  test('calls to the model are counted, and a user has a daily share of them', async () => {
+    const usual = agentImpl;
+    agentImpl = async (q) => ({ ...(await usual(q)), steps: 29 });
+    try {
+      await ask(ALICE, 'перше');
+      await age(ALICE, '1 minute');
+      assert.ok((await ask(ALICE, 'друге')).viaAgent, '29 of 30 used');
+      await age(ALICE, '1 minute');
+      assert.match((await ask(ALICE, 'третє')).text, /Ваші запити до моделі на сьогодні закінчились/);
+    } finally { agentImpl = usual; }
+  });
+
   test('one question at a time per user', async () => {
     const first = await handleUpdate(msg(ALICE, 'перше'), deps);
     assert.ok(first.job);
@@ -271,6 +316,38 @@ describe('questions, limits, cache', () => {
   test('admin /stats reports today', async () => {
     const r = await handleUpdate(msg(ADMIN, '/stats'), deps);
     assert.match((r.actions[0] as { text: string }).text, /Токени: .* з 150/);
+  });
+});
+
+describe('flood', () => {
+  test('a limiter tells once per burst and opens again after the window', () => {
+    const l = createLimiter(2, 1000);
+    assert.deepEqual([0, 1, 2, 3].map((t) => l.hit('a', t)), ['ok', 'ok', 'first_over', 'over']);
+    assert.equal(l.hit('b', 3), 'ok', 'others are not affected');
+    assert.equal(l.hit('a', 1500), 'ok');
+  });
+
+  test('too many actions a minute: one message, then silence; presses are still answered; the admin is exempt', async () => {
+    const DAVE = 990_000_000_008;
+    for (let i = 0; i < 300; i++) await handleUpdate(msg(DAVE, 'x', 'group'), deps);
+    assert.match((await handleUpdate(msg(DAVE, '/menu'), deps)).actions.map((a) => ('text' in a ? a.text : '')).join(), /Забагато дій/);
+    assert.deepEqual((await handleUpdate(msg(DAVE, '/menu'), deps)).actions, []);
+    assert.deepEqual((await handleUpdate(press(DAVE, 'm:similar:1'), deps)).actions.map((a) => a.kind), ['answer_callback']);
+    for (let i = 0; i < 301; i++) await handleUpdate(msg(ADMIN, 'x', 'group'), deps);
+    assert.ok((await handleUpdate(msg(ADMIN, '/menu'), deps)).actions.length);
+  });
+
+  test('many requests for access: the admin sees ten an hour and one warning, every user is registered', async () => {
+    const toAdmin: string[] = [];
+    for (let i = 0; i < 14; i++) {
+      const r = await handleUpdate(msg(990_000_000_050 + i, '/start'), deps);
+      assert.match((r.actions[0] as { text: string }).text, /заявку надіслано/);
+      toAdmin.push(...r.actions.slice(1).map((a) => a.kind));
+    }
+    assert.ok(toAdmin.filter((k) => k === 'approval').length <= 10);
+    assert.equal(toAdmin.filter((k) => k === 'text').length, 1);
+    const { rows: [n] } = await owner().query("SELECT count(*)::int n FROM movies.bot_users WHERE tg_id BETWEEN 990000000050 AND 990000000063 AND status = 'pending'");
+    assert.equal(n.n, 14);
   });
 });
 

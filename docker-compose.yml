@@ -3,6 +3,7 @@ name: support-ai
 # Usage:
 #   docker compose up -d                      # core stack
 #   docker compose --profile tunnel up -d     # + webhook proxy and ngrok tunnel (npm run bot:tunnel)
+#   docker compose --profile appsmith up -d   # + Appsmith; create its admin account right away
 # All ports are bound to 127.0.0.1 only — nothing is exposed to the LAN.
 
 x-n8n-env: &n8n-env
@@ -83,7 +84,7 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD}
 
   n8n:
-    image: n8nio/n8n:2.46.7
+    image: n8nio/n8n:2.50.12
     restart: unless-stopped
     environment:
       <<: *n8n-env
@@ -108,7 +109,7 @@ services:
       start_period: 40s
 
   n8n-worker:
-    image: n8nio/n8n:2.46.7
+    image: n8nio/n8n:2.50.12
     restart: unless-stopped
     command: worker --concurrency=5
     extra_hosts:
@@ -129,7 +130,7 @@ services:
 
   # One runner sidecar per n8n process that executes Code nodes
   n8n-runner:
-    image: n8nio/runners:2.46.7
+    image: n8nio/runners:2.50.12
     restart: unless-stopped
     environment:
       N8N_RUNNERS_TASK_BROKER_URI: http://n8n:5679
@@ -145,7 +146,7 @@ services:
       n8n: { condition: service_healthy }
 
   n8n-worker-runner:
-    image: n8nio/runners:2.46.7
+    image: n8nio/runners:2.50.12
     restart: unless-stopped
     environment:
       N8N_RUNNERS_TASK_BROKER_URI: http://n8n-worker:5679
@@ -155,8 +156,10 @@ services:
     depends_on:
       n8n-worker: { condition: service_healthy }
 
+  # Not used yet, so off by default: until its first account is created, anyone who opens it becomes its admin.
   appsmith:
     image: appsmith/appsmith-ce:v2.6.0
+    profiles: ["appsmith"]
     restart: unless-stopped
     environment:
       APPSMITH_DISABLE_TELEMETRY: "true"
@@ -208,6 +211,7 @@ services:
       ADMIN_TELEGRAM_ID: ${ADMIN_TELEGRAM_ID:-}
       BOT_DAILY_TOKENS: ${BOT_DAILY_TOKENS:-150000}
       BOT_USER_DAILY_TOKENS: ${BOT_USER_DAILY_TOKENS:-30000}
+      BOT_USER_DAILY_REQUESTS: ${BOT_USER_DAILY_REQUESTS:-30}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}   # outage alerts to the admin, independent of n8n
       NGROK_DOMAIN: ${NGROK_DOMAIN:-}
       BOT_LOG_DIR: /app/logs
@@ -222,7 +226,7 @@ services:
 
   # Public entry for Telegram: passes only /webhook/* to n8n (never the editor).
   webhook-proxy:
-    image: caddy:2.10.2-alpine
+    image: caddy:2.11.9-alpine
     profiles: ["tunnel"]
     restart: unless-stopped
     volumes:

@@ -15,6 +15,14 @@ export function shouldTell(key: ProblemId, now = Date.now()): boolean {
   return true;
 }
 
+const LIMIT_REPEAT_MS = 6 * 3600_000;
+/** Groq frees a request every few minutes, so its daily limit can be hit again and again: tell about it rarely. */
+export function shouldTellLimit(key: 'requests_low' | 'requests_out', now = Date.now()): boolean {
+  if (now - (told.get(key) ?? -Infinity) < LIMIT_REPEAT_MS) return false;
+  told.set(key, now);
+  return true;
+}
+
 let tokensToldUntil = 0;
 /** True once per "out of tokens" period, however long it lasts. */
 export function shouldTellTokens(until: Date, now = Date.now()): boolean {

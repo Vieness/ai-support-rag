@@ -5,6 +5,7 @@
 //   - `adminOnly` hides it from everybody else and refuses to open it;
 //   - the "back" and "main menu" buttons are added automatically.
 // Screens read only the database, so browsing costs no tokens. A button that asks the agent is made with askButton().
+import { requestQuota } from '../lib/llm.ts';
 import { botConfig } from './config.ts';
 import { recentProblems } from './log.ts';
 import * as store from './store.ts';
@@ -188,7 +189,7 @@ export const SECTIONS: Section[] = [
   },
   {
     id: 'stats', parent: 'admin', menu: '📈 Статистика', adminOnly: true, description: 'Статистика за сьогодні',
-    render: async () => ({ text: texts.stats(await store.todayStats()) }),
+    render: async () => ({ text: texts.stats(await store.todayStats(), requestQuota()) }),
   },
   {
     id: 'errors', parent: 'admin', menu: '⚠️ Помилки', adminOnly: true, description: 'Останні проблеми',
