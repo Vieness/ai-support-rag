@@ -46,14 +46,16 @@ const inPairs = (buttons: Button[]) =>
   Array.from({ length: Math.ceil(buttons.length / 2) }, (_, i) => buttons.slice(i * 2, i * 2 + 2));
 
 /** Questions about one film. They name it in full, so an old button never means the film discussed last. */
-export const FILM_QUESTIONS: Record<string, { label: string; question: (film: string) => string }> = {
-  end: { label: '🏁 Чим закінчується', question: (f) => `Чим закінчується фільм «${f}»?` },
-  hero: { label: '👥 Головні герої', question: (f) => `Хто головні герої фільму «${f}»?` },
-  like: { label: '🍿 Схожі фільми', question: (f) => `Знайди інші фільми зі схожим сюжетом, як у «${f}»` },
+export const FILM_QUESTIONS: Record<string, { label: string; focus: string; question: (film: string) => string }> = {
+  end: { label: '🏁 Чим закінчується', focus: 'ending', question: (f) => `Чим закінчується фільм «${f}»?` },
+  hero: { label: '👥 Головні герої', focus: 'main characters', question: (f) => `Хто головні герої фільму «${f}»?` },
 };
 const askButton = (key: string, film: store.Film): Button =>
   ({ text: FILM_QUESTIONS[key]!.label, callback_data: `q:${key}:${film.id}` });
-const filmQuestions = (film: store.Film) => inPairs(Object.keys(FILM_QUESTIONS).map((k) => askButton(k, film)));
+/** Buttons about a film; `similar` opens the list of similar ones, which comes from the database. */
+const filmButtons = (film: store.Film, similar: Button) =>
+  inPairs([...Object.keys(FILM_QUESTIONS).map((k) => askButton(k, film)), ...(film.has_similar ? [similar] : [])]);
+const SIMILAR = '🍿 Схожі фільми';
 
 // ---------- sections ----------
 
@@ -73,7 +75,7 @@ const GENRES: { id: string; label: string; genre: string }[] = [
 ];
 const PAGE = 8;
 
-function filmCard(film: store.Film) {
+function filmCard(film: store.Film, list: string[] = []) {
   const plot = film.plot.replace(/\s+/g, ' ').trim();
   return {
     text: [
@@ -83,7 +85,7 @@ function filmCard(film: store.Film) {
       `\n<blockquote expandable>${escapeHtml(short(plot, 1500))}</blockquote>`, // a few lines, the rest opens on a tap
       `\n<a href="${escapeHtml(film.source_url)}">Вікіпедія</a>`,
     ].filter(Boolean).join('\n'),
-    rows: filmQuestions(film),
+    rows: filmButtons(film, open(SIMILAR, 'similar', film.id, ...list)),
   };
 }
 
@@ -119,8 +121,21 @@ export const SECTIONS: Section[] = [
     render: async (_, [id, genre, page]) => {
       const film = await store.filmById(Number(id));
       return {
-        ...(film ? filmCard(film) : { text: 'Такого фільму в базі немає.' }),
+        ...(film ? filmCard(film, genre ? [genre, page ?? '0'] : []) : { text: 'Такого фільму в базі немає.' }),
         ...(genre && { back: open('⬅️ До списку', 'genre', genre, page ?? 0) }),
+      };
+    },
+  },
+  {
+    id: 'similar',
+    render: async (_, [id, ...list]) => {
+      const film = await store.filmById(Number(id));
+      if (!film) return { text: 'Такого фільму в базі немає.' };
+      const films = await store.similarFilms(film.id);
+      return {
+        text: `🍿 <b>Схожі на ${escapeHtml(filmName(film))}</b>\nЗа сюжетом і жанрами. Натисніть, щоб відкрити картку.`,
+        rows: films.map((f) => [open(short(filmName(f)), 'film', f.id)]),
+        back: open('⬅️ До фільму', 'film', film.id, ...list),
       };
     },
   },
@@ -204,14 +219,14 @@ export const commandList = (isAdmin: boolean) =>
 export async function answerButtons(answer: string, titles: string[]): Promise<Button[][]> {
   const films = (await store.filmsNamed(titles)).filter((f) => !f.release_year || answer.includes(String(f.release_year)));
   const about = films.length === 1
-    ? filmQuestions(films[0]!)
+    ? filmButtons(films[0]!, openBelow(SIMILAR, 'similar', films[0]!.id))
     : films.slice(0, 5).map((f) => [openBelow(`🎬 ${short(filmName(f))}`, 'film', f.id)]);
   return [...about, [openBelow('🏠 Меню', HOME)]];
 }
 
 /** The question behind a "q:…" button. */
-export async function buttonQuestion(key: string, filmId: number): Promise<string | undefined> {
+export async function buttonQuestion(key: string, filmId: number): Promise<{ question: string; film: { id: number; focus: string } } | undefined> {
   const q = Object.hasOwn(FILM_QUESTIONS, key) ? FILM_QUESTIONS[key] : undefined;
   const film = q && await store.filmById(filmId);
-  return film && q.question(filmName(film)).slice(0, botConfig.maxQuestionChars);
+  return film && { question: q.question(filmName(film)).slice(0, botConfig.maxQuestionChars), film: { id: film.id, focus: q.focus } };
 }

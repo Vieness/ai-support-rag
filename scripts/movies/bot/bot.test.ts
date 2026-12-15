@@ -40,12 +40,14 @@ function vec(seed: number): number[] {
 const meaning: Record<string, number> = {};
 const textSeed = (t: string) => [...t].reduce((h, c) => Math.imul(h, 31) + c.codePointAt(0)!, 7);
 let agentCalls = 0;
+let filmCalls = 0;
 let lastEarlier: string[] = [];
 let agentImpl: (q: string) => Promise<AgentResult> = async (q) => ({
   answer: `**Titanic** (1997) — answer to: ${q}`, usage: { input: 1500, output: 200 }, toolCalls: [{}], citedFilms: ['Titanic'],
 });
 const deps: Deps = {
   runAgent: (q, earlier) => { agentCalls++; lastEarlier = earlier.map((t) => t.question); return agentImpl(q); },
+  aboutFilm: (_, q) => { filmCalls++; return agentImpl(q); },
   embed: async (t) => vec(meaning[t] ?? textSeed(t)),
   agentVersion: VERSION,
 };
@@ -407,9 +409,63 @@ describe('menu', () => {
     assert.ok(!tooSoon.job, 'buttons obey the limits');
     await age(EVE, '1 minute');
     const asked = await handleUpdate(press(EVE, end), deps);
-    let question = '';
-    await answerJob(asked.job!.id, { ...deps, runAgent: async (q) => { question = q; return agentImpl(q); } });
-    assert.equal(question, 'Чим закінчується фільм «Titanic (1997)»?');
+    let got: unknown[] = [];
+    agentCalls = 0;
+    await answerJob(asked.job!.id, { ...deps, aboutFilm: async (id, q, focus) => { got = [`q:end:${id}`, q, focus]; return agentImpl(q); } });
+    assert.deepEqual(got, [end, 'Чим закінчується фільм «Titanic (1997)»?', 'ending']);
+    assert.equal(agentCalls, 0, 'the film is known: no search');
+
+    // The question names the film, so the answer is reusable although it was asked inside a conversation.
+    await age(EVE, '1 minute');
+    filmCalls = 0;
+    const again = await handleUpdate(press(EVE, end), deps);
+    assert.ok(!again.job && screenOf(again).text.includes('Titanic'));
+    assert.equal(filmCalls, 0);
+  });
+
+  test('a film named in the question is found without the model, only when it is clear which', async () => {
+    const { namedFilm, titleIn } = await import('../lib/named-film.ts');
+    const is = async (q: string, title: string, year?: number) => {
+      const f = await namedFilm(q);
+      assert.equal(f?.title, title, q);
+      assert.equal(f?.year, year, q);
+    };
+    await is('Чим закінчується Titanic?', 'Titanic');
+    await is('чим закінчується titanic 1953', 'titanic', 1953);
+    await is('хто лиходій в Alien?', 'Alien');
+    await is('Хто головні герої «The Godfather» (1972)?', 'The Godfather', 1972);
+    await is('How does The Last Samurai end?', 'The Last Samurai');
+    assert.doesNotMatch((await namedFilm('who is the villain in The Last Samurai?'))!.focus, /last/i);
+    for (const q of [
+      'знайди фільм схожий на mad max 2015 року хочу екшон', 'чим закінчується Mad Max 2015', 'чим закінчується Титанік',
+      'a man goes up the hill', 'що краще: «Alien» чи «Aliens»?', 'чим він закінчується?', 'дякую',
+      'фільм, де astronaut сам вирощує картоплю на Марсі і чекає на допомогу з Earth',
+    ]) assert.equal(await namedFilm(q), undefined, q);
+    assert.equal(titleIn('films like Alien'), undefined);
+  });
+
+  test('a film without vectors can be opened and asked about, but has no similar films', async () => {
+    const { rows: [f] } = await owner().query("SELECT id FROM movies.films WHERE title = 'Stalker' AND release_year = 1979 AND indexed_at IS NULL");
+    const card = screenOf(await handleUpdate(press(EVE, `n:film:${f.id}`), deps));
+    assert.match(card.text, /Stalker \(1979\)/);
+    assert.ok(data(card).includes(`q:end:${f.id}`));
+    assert.ok(!data(card).some((d) => d.includes('similar')));
+  });
+
+  test('similar films come from the database: no agent, no limits, old buttons included', async () => {
+    const { rows: [f] } = await owner().query("SELECT id FROM movies.films WHERE title = 'Toy Story' AND indexed_at IS NOT NULL");
+    agentCalls = 0;
+    for (const button of [`m:similar:${f.id}:family:2`, `n:similar:${f.id}`, `q:like:${f.id}`]) {
+      const r = await handleUpdate(press(EVE, button), deps);
+      assert.ok(!r.job);
+      const s = screenOf(r);
+      const titles = s.rows.flat().map((b) => b.text);
+      assert.ok(titles.includes('Toy Story 2 (1999)') && titles.includes('Toy Story 3 (2010)'), titles.join());
+      assert.ok(!titles.includes('Toy Story (1995)'), 'not the film itself');
+      assert.equal(s.message_id === undefined, !button.startsWith('m:'));
+    }
+    assert.ok(data(screenOf(await handleUpdate(press(EVE, `m:similar:${f.id}:family:2`), deps))).includes(`m:film:${f.id}:family:2`), 'back to the same list');
+    assert.equal(agentCalls, 0);
   });
 
   test('history shows only your own answers', async () => {

@@ -1,7 +1,8 @@
 // Retrieval over movie plots: hybrid film-level search in Postgres (movies.search), title lookup
 // (movies.find_films) and prompt context building.
 import { db } from '../../lib/db.ts';
-import { embedOne, estimateTokens, toVectorLiteral } from './llm.ts';
+import { chunkPlot, contextHeader } from './chunking.ts';
+import { embed, embedOne, estimateTokens, toVectorLiteral } from './llm.ts';
 
 export interface SearchSettings {
   /** Max chunks returned (spread over films). */
@@ -81,27 +82,58 @@ export async function findFilms(title: string, year?: number | null, limit = 5):
   return rows;
 }
 
-/** A film's chunks most related to `focus` (e.g. "ending", "villain"), in story order. */
-export async function filmExcerpts(filmId: number, focus: string | null, maxChunks = 3): Promise<Hit[]> {
-  if (!focus) {
-    const { rows } = await db('support_agent').query<Hit>(
-      `SELECT c.id AS chunk_id, f.id AS film_id, c.chunk_index, f.title, f.release_year, f.genres, f.source_url, c.content,
-              0::float8 AS score, NULL AS vector_rank, NULL AS text_rank, NULL AS plot_rank, true AS title_match,
-              0::float8 AS distance, NULL::float8 AS plot_distance
-         FROM movies.chunks c JOIN movies.films f ON f.id = c.film_id
-        WHERE c.film_id = $1 ORDER BY c.chunk_index LIMIT $2`, [filmId, maxChunks]);
-    return rows;
+/** Plots up to this length go to the model whole: about the price of three chunks, and nothing is missed. */
+export const WHOLE_PLOT_CHARS = 3600;
+const ASKS_ENDING = /\b(end|ends|ended|ending|endings|final|finale|climax|conclusion|outcome|fate|last)\b|закінч|завершу|фінал|кінець|кінці/i;
+
+export interface FilmText { film_id: number; title: string; release_year: number | null; genres: string[]; text: string; whole: boolean }
+
+/**
+ * What the database knows about a film. A longer plot is cut to the parts related to `focus`: an ending is simply
+ * the last part (the vector of the word "ending" does not find it), anything else is found by meaning. Films without
+ * stored chunks (most of the database) are cut and compared on the fly.
+ */
+export async function filmText(filmId: number, focus: string | null, maxChars = WHOLE_PLOT_CHARS, maxChunks = 3): Promise<FilmText | undefined> {
+  const { rows: [f] } = await db('support_agent').query<Omit<FilmText, 'text' | 'whole'> & { plot: string; indexed: boolean }>(
+    'SELECT id AS film_id, title, release_year, genres, plot, indexed_at IS NOT NULL AS indexed FROM movies.films WHERE id = $1', [filmId]);
+  if (!f) return undefined;
+  const { plot, indexed, ...film } = f;
+  const full = plot.replace(/\s+/g, ' ').trim();
+  if (full.length <= maxChars) return { ...film, text: full, whole: true };
+
+  const parts = chunkPlot(plot);
+  /** As many parts in a row as fit, at least one. */
+  const fitting = (order: number[]) => {
+    let size = 0;
+    return order.filter((i, n) => (size += parts[i]!.length) <= maxChars || n === 0);
+  };
+  let picked: number[];
+  if (!focus) picked = fitting(parts.map((_, i) => i));
+  else if (ASKS_ENDING.test(focus)) picked = fitting(parts.map((_, i) => i).reverse());
+  else if (indexed) {
+    const { rows } = await db('support_agent').query<{ chunk_index: number }>(
+      'SELECT chunk_index FROM movies.chunks WHERE film_id = $1 ORDER BY embedding <=> $2::vector LIMIT $3',
+      [filmId, toVectorLiteral(await embedOne(focus)), maxChunks]);
+    picked = rows.map((r) => r.chunk_index);
+  } else {
+    const [q, ...vectors] = await embed([focus, ...parts.map((p) => `${contextHeader(film)}\n${p}`)]);
+    picked = vectors.map((v, i) => ({ i, score: cosine(q!, v) })).sort((x, y) => y.score - x.score).slice(0, maxChunks).map((x) => x.i);
   }
-  const v = toVectorLiteral(await embedOne(focus));
-  const { rows } = await db('support_agent').query<Hit>(
-    `SELECT * FROM (
-       SELECT c.id AS chunk_id, f.id AS film_id, c.chunk_index, f.title, f.release_year, f.genres, f.source_url, c.content,
-              0::float8 AS score, NULL AS vector_rank, NULL AS text_rank, NULL AS plot_rank, true AS title_match,
-              c.embedding <=> $2::vector AS distance, NULL::float8 AS plot_distance
-         FROM movies.chunks c JOIN movies.films f ON f.id = c.film_id
-        WHERE c.film_id = $1 ORDER BY c.embedding <=> $2::vector LIMIT $3) s
-     ORDER BY chunk_index`, [filmId, v, maxChunks]);
-  return rows;
+  picked.sort((x, y) => x - y);
+  let text = picked[0] ? '[...] ' : '';
+  picked.forEach((i, n) => {
+    const prev = picked[n - 1];
+    const part = parts[i] ?? '';
+    text += prev === undefined ? part : prev === i - 1 ? ` ${stripOverlap(parts[prev]!, part)}` : ` [...] ${part}`;
+  });
+  if (picked.at(-1) !== parts.length - 1) text += ' [...]';
+  return { ...film, text, whole: false };
+}
+
+function cosine(a: number[], b: number[]): number {
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) { dot += a[i]! * b[i]!; na += a[i]! ** 2; nb += b[i]! ** 2; }
+  return dot / (Math.sqrt(na * nb) || 1);
 }
 
 // ---------- context for the LLM ----------
