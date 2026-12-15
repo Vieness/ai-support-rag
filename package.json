@@ -1,6 +1,6 @@
 {
   "name": "ai-support-rag",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "AI support service on n8n + Postgres/pgvector, with a learning RAG agent over movie plots",
