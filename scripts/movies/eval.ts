@@ -7,7 +7,7 @@
 //
 // Retrieval metrics (positive cases): hit@1 = expected film ranked first; recall = expected film reaches the
 // LLM context; MRR = mean 1/rank. Negative cases pass when search returns nothing (so no LLM call is made).
-import { readFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { closeDb, db, describeDbError } from '../lib/db.ts';
@@ -36,6 +36,7 @@ const { values } = parseArgs({
     sweep: { type: 'boolean' },
     agent: { type: 'boolean' },
     only: { type: 'string' },
+    'max-calls': { type: 'string' }, // --agent: stop after this many model calls, so the bot keeps some of the daily limit
     verbose: { type: 'boolean', short: 'v' },
   },
 });
@@ -120,40 +121,63 @@ async function evalRetrieval(settings: Settings, embeddings: Map<string, number[
 
 const NOT_FOUND = /not (in|found in) the database|couldn't find|could not find|no (such )?film|немає в базі|не знайдено|не знайшов|не знайшла|відсутн|(у|в) баз[іи] (даних )?немає|немає (такого )?фільму/i;
 
+interface AgentRow { id: string; ok: boolean; steps: number; tools: string[]; usage: { input: number; output: number; reasoning: number }; answer: string }
+
+/**
+ * Groq's free tier allows fewer requests a day than a full run needs. So the run stops at the limit, keeps what is
+ * done, and the same command continues it later. A changed agent starts over: its answers are not comparable.
+ */
 async function evalAgent(): Promise<void> {
-  const { runAgent } = await import('./agent-core.ts');
-  let pass = 0;
-  let tokensIn = 0;
-  let tokensOut = 0;
-  const rows: unknown[] = [];
+  const { AGENT_VERSION, runAgent } = await import('./agent-core.ts');
+  const { RateLimitError } = await import('./lib/llm.ts');
+  const dir = join(ROOT, 'evals', 'movies', 'runs');
+  mkdirSync(dir, { recursive: true });
+  const progressFile = join(dir, 'in-progress.json');
+  const saved = existsSync(progressFile)
+    ? JSON.parse(readFileSync(progressFile, 'utf8')) as { version: string; rows: AgentRow[] } : undefined;
+  const done = new Map((saved?.version === AGENT_VERSION ? saved.rows : []).map((row) => [row.id, row]));
+  if (done.size) console.log(`Continuing: ${done.size} questions already done`);
+  const maxCalls = Number(values['max-calls'] ?? Infinity);
+  let calls = 0;
+  let stopped = '';
+  const failed: string[] = [];
   for (const c of cases) {
+    if (done.has(c.id)) continue;
+    if (calls >= maxCalls) { stopped = `${calls} model calls made (--max-calls)`; break; }
     const filters = [c.yearFrom && `released in ${c.yearFrom} or later`, c.yearTo && `released in ${c.yearTo} or earlier`].filter(Boolean);
     const question = filters.length ? `${c.q} (${filters.join(', ')})` : c.q;
     let r: Awaited<ReturnType<typeof runAgent>>;
     try {
       r = await runAgent(question, { quiet: true });
     } catch (e) {
-      // One failed API call should not lose a 30-minute run.
+      if (e instanceof RateLimitError) { stopped = e.message.slice(0, 200); break; }
+      // One failed API call should not lose a 30-minute run. Not saved: the next run asks again.
       console.log(`FAIL ${c.id.padEnd(16)} error: ${(e as Error).message.slice(0, 160)}`);
-      rows.push({ id: c.id, ok: false, error: (e as Error).message });
+      failed.push(c.id);
       continue;
     }
     const answer = norm(r.answer);
     const ok = c.expect.length ? c.expect.some((t) => answer.includes(norm(t))) : NOT_FOUND.test(r.answer) && !r.citedFilms.length;
-    if (ok) pass++;
-    tokensIn += r.usage.input;
-    tokensOut += r.usage.output;
-    rows.push({ id: c.id, ok, steps: r.steps, tools: r.toolCalls.map((t) => t.name), usage: r.usage, answer: r.answer });
-    console.log(`${ok ? 'PASS' : 'FAIL'} ${c.id.padEnd(16)} ${String(r.steps).padStart(2)} steps ${String(r.usage.input).padStart(5)} in ${String(r.usage.output).padStart(4)} out  ` +
+    calls += r.steps;
+    done.set(c.id, { id: c.id, ok, steps: r.steps, tools: r.toolCalls.map((t) => t.name), usage: r.usage, answer: r.answer });
+    writeFileSync(progressFile, JSON.stringify({ version: AGENT_VERSION, rows: [...done.values()] }, null, 2));
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${c.id.padEnd(16)} ${String(r.steps).padStart(2)} calls ${String(r.usage.input).padStart(5)} in ${String(r.usage.output).padStart(4)} out  ` +
       `${r.toolCalls.map((t) => `${t.name}(${JSON.stringify(t.args).slice(0, 60)})`).join(' → ')}`);
     if (!ok || values.verbose) console.log(`     ${r.answer.replace(/\s+/g, ' ').slice(0, 220)}`);
   }
-  console.log(`\nAgent: ${pass}/${cases.length} correct (${pct(pass, cases.length)}) · avg ${Math.round(tokensIn / cases.length)} in / ` +
-    `${Math.round(tokensOut / cases.length)} out tokens per question`);
-  const dir = join(ROOT, 'evals', 'movies', 'runs');
-  mkdirSync(dir, { recursive: true });
+
+  const rows = cases.flatMap((c) => done.get(c.id) ?? []);
+  const sum = (f: (row: AgentRow) => number) => rows.reduce((n, row) => n + f(row), 0);
+  const pass = sum((row) => Number(row.ok));
+  const average = (n: number) => (rows.length ? n / rows.length : 0);
+  console.log(`\nAgent: ${pass}/${rows.length} correct (${pct(pass, rows.length)}), ${cases.length - rows.length} of ${cases.length} not done · ` +
+    `avg ${Math.round(average(sum((row) => row.usage.input)))} in / ${Math.round(average(sum((row) => row.usage.output)))} out tokens, ` +
+    `${average(sum((row) => row.steps)).toFixed(1)} model calls per question`);
+  if (stopped) console.log(`Stopped: ${stopped}\nRun the same command later to continue.`);
+  if (stopped || failed.length || rows.length < allCases.length) return;
   const file = join(dir, `agent-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-  writeFileSync(file, JSON.stringify({ pass, total: cases.length, rows }, null, 2));
+  writeFileSync(file, JSON.stringify({ version: AGENT_VERSION, pass, total: cases.length, rows }, null, 2));
+  rmSync(progressFile);
   console.log(`Details: ${file}`);
 }
 

@@ -218,19 +218,21 @@ export interface Film {
   id: number; title: string; release_year: number | null; genres: string[]; runtime_min: number | null; source_url: string;
   /** The beginning only. */
   plot: string;
+  /** Similar films are found by the plot's vector, which only some films have. */
+  has_similar: boolean;
 }
-const FILM = 'id, title, release_year, genres, runtime_min::float8 AS runtime_min, source_url, left(plot, 1600) AS plot';
+const FILM = 'id, title, release_year, genres, runtime_min::float8 AS runtime_min, source_url, left(plot, 1600) AS plot, plot_embedding IS NOT NULL AS has_similar';
 
 export async function filmById(id: number): Promise<Film | undefined> {
   if (!Number.isInteger(id) || id <= 0 || id > 2 ** 31 - 1) return undefined;
-  const { rows } = await pool().query<Film>(`SELECT ${FILM} FROM movies.films WHERE id = $1 AND indexed_at IS NOT NULL`, [id]);
+  const { rows } = await pool().query<Film>(`SELECT ${FILM} FROM movies.films WHERE id = $1`, [id]);
   return rows[0];
 }
 
 export async function filmsNamed(titles: string[]): Promise<Film[]> {
   if (!titles.length) return [];
   const { rows } = await pool().query<Film>(
-    `SELECT ${FILM} FROM movies.films WHERE title = ANY($1) AND indexed_at IS NOT NULL ORDER BY array_position($1, title), release_year`, [titles]);
+    `SELECT ${FILM} FROM movies.films WHERE title = ANY($1) ORDER BY array_position($1, title), release_year`, [titles]);
   return rows;
 }
 
@@ -240,6 +242,32 @@ export async function filmsByGenre(genre: string, offset: number, limit: number)
   const { rows } = await pool().query<Film>(
     `SELECT ${FILM} FROM movies.films WHERE ${where} ORDER BY revenue DESC NULLS LAST, id OFFSET $2 LIMIT $3`, [genre, offset, limit]);
   return { films: rows, total: n!.total };
+}
+
+/**
+ * Films with a similar plot and genres, from the vectors computed at indexing: no model, no tokens. Plots alone put
+ * "A Goofy Movie" next to "Mad Max" (both are road trips). A shared genre counts more the rarer it is; the weight
+ * 0.3 was chosen by comparing 0-0.3 on ten well-known films.
+ */
+export async function similarFilms(id: number, limit = 6): Promise<Film[]> {
+  const { rows } = await pool().query<Film>(
+    `WITH weight AS (
+       SELECT genre, ln((SELECT count(*) FROM movies.films WHERE indexed_at IS NOT NULL)::float8 / count(*)) AS w
+         FROM movies.films, unnest(genres) AS genre WHERE indexed_at IS NOT NULL GROUP BY genre
+     ), base AS (
+       SELECT b.id, b.genres, b.plot_embedding,
+              (SELECT coalesce(sum(w), 0) FROM weight WHERE genre = ANY(b.genres)) AS total
+         FROM movies.films b WHERE b.id = $1
+     ), best AS (
+       SELECT f.id AS film_id, (f.plot_embedding <=> b.plot_embedding) - 0.3 * coalesce(s.shared / nullif(s.own + b.total - s.shared, 0), 0) AS score
+         FROM movies.films f CROSS JOIN base b
+         CROSS JOIN LATERAL (SELECT coalesce(sum(w) FILTER (WHERE genre = ANY(b.genres)), 0) AS shared, coalesce(sum(w), 0) AS own
+                               FROM weight WHERE genre = ANY(f.genres)) s
+        WHERE f.indexed_at IS NOT NULL AND f.plot_embedding IS NOT NULL AND f.id <> b.id
+        ORDER BY score LIMIT $2
+     )
+     SELECT ${FILM} FROM best JOIN movies.films ON id = film_id ORDER BY score`, [id, limit]);
+  return rows;
 }
 
 export async function randomFilm(): Promise<Film | undefined> {

@@ -6,7 +6,7 @@
 // Every POST needs the X-Api-Key header (MOVIE_AGENT_API_KEY).
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { AGENT_VERSION, runAgent } from '../agent-core.ts';
+import { AGENT_VERSION, answerAboutFilm, runAgent } from '../agent-core.ts';
 import { embedOne } from '../lib/llm.ts';
 import { closeDb, db } from '../../lib/db.ts';
 import { botConfig } from './config.ts';
@@ -22,6 +22,7 @@ const deps: Deps = {
     onStep,
     history: earlier.flatMap((t) => [{ role: 'user' as const, content: t.question }, { role: 'assistant' as const, content: t.answer }]),
   }),
+  aboutFilm: (filmId, question, focus, onStep) => answerAboutFilm(filmId, question, focus, { onStep }),
   embed: embedOne,
   agentVersion: AGENT_VERSION,
 };

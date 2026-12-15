@@ -53,12 +53,15 @@ export interface StatusLine { show: (text: string) => void; stop: () => Promise<
 
 export interface Deps {
   runAgent: (question: string, earlier: store.Turn[], onStep: (step: AgentStep) => void) => Promise<AgentResult>;
+  /** A question from a button under a film: the film is known, so no search is needed. */
+  aboutFilm: (filmId: number, question: string, focus: string, onStep: (step: AgentStep) => void) => Promise<AgentResult>;
   statusLine?: (chatId: number) => StatusLine;
   embed: (text: string) => Promise<number[]>;
   agentVersion: string;
 }
 
-interface Job { tgId: number; chatId: number; question: string; norm: string; language: string; embedding: number[]; earlier: store.Turn[]; cacheable: boolean; created: number }
+interface Job { tgId: number; chatId: number; question: string; norm: string; language: string; embedding: number[]; earlier: store.Turn[]; cacheable: boolean; film?: AboutFilm; created: number }
+interface AboutFilm { id: number; focus: string }
 const jobs = new Map<string, Job>();
 const JOB_TTL_MS = 10 * 60_000;
 
@@ -163,8 +166,8 @@ async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult
   return askAgent(question, chatId, viewer, deps);
 }
 
-/** Limits, cache, then the queue. `question` was typed or comes from a button. */
-async function askAgent(question: string, chatId: number, { tgId, isAdmin }: Viewer, deps: Deps): Promise<UpdateResult> {
+/** Limits, cache, then the queue. `question` was typed, or comes from a button about `film`. */
+async function askAgent(question: string, chatId: number, { tgId, isAdmin }: Viewer, deps: Deps, film?: AboutFilm): Promise<UpdateResult> {
   if (question.length > botConfig.maxQuestionChars) return { actions: [text(chatId, texts.tooLong(question.length))] };
 
   const gate = await store.acquire(tgId, { exempt: isAdmin });
@@ -190,7 +193,7 @@ async function askAgent(question: string, chatId: number, { tgId, isAdmin }: Vie
     }
     // With no earlier questions there is nothing to depend on: the agent sees exactly the cached words.
     const earlier = await store.recentTurns(tgId);
-    const independent = !earlier.length || !dependsOnContext(question);
+    const independent = film || !earlier.length || !dependsOnContext(question);
     const hit = independent ? await store.findCached(deps.agentVersion, language, norm, embedding) : undefined;
     if (hit) {
       await store.touchCache(hit.id);
@@ -204,7 +207,7 @@ async function askAgent(question: string, chatId: number, { tgId, isAdmin }: Vie
       return { actions: [text(chatId, texts.queueFull)] };
     }
     const id = randomUUID();
-    jobs.set(id, { tgId, chatId, question, norm, language, embedding, earlier, cacheable: !earlier.length, created: Date.now() });
+    jobs.set(id, { tgId, chatId, question, norm, language, embedding, earlier, cacheable: !!film || !earlier.length, film, created: Date.now() });
     return { actions: [], job: { id, chat_id: chatId } };
   } catch (e) {
     await store.release(tgId).catch(() => {});
@@ -233,7 +236,9 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
   const progress = (p: Progress) => status?.show(texts.progress(p));
   try {
     if (queue.size()) progress({ kind: 'queue' });
-    const r = await queue.run(() => withDeadline(deps.runAgent(job.question, job.earlier, progress), botConfig.answerTimeoutSec));
+    const { film } = job;
+    const run = () => (film ? deps.aboutFilm(film.id, job.question, film.focus, progress) : deps.runAgent(job.question, job.earlier, progress));
+    const r = await queue.run(() => withDeadline(run(), botConfig.answerTimeoutSec));
     const ms = Date.now() - t0;
     let cacheId: number | undefined;
     // Cache only answers that came from the database (a tool was used) and owe nothing to a conversation.
@@ -308,10 +313,13 @@ async function handleCallback(cb: NonNullable<TgUpdate['callback_query']>, deps:
     if (cb.message?.chat.type !== 'private') return { actions: [toast('')] };
     const chatId = cb.message.chat.id;
     const viewer: Viewer = { tgId: cb.from.id, isAdmin };
+    if (kind === 'q' && name === 'like') { // a button from before v0.6: this question went to the agent then
+      return { actions: [toast(''), screen(chatId, await render('similar', viewer, args))] };
+    }
     if (kind === 'q') {
-      const question = await buttonQuestion(name, Number(args[0]));
-      if (!question) return { actions: [toast(texts.oldButton)] };
-      const result = await askAgent(question, chatId, viewer, deps);
+      const asked = await buttonQuestion(name, Number(args[0]));
+      if (!asked) return { actions: [toast(texts.oldButton)] };
+      const result = await askAgent(asked.question, chatId, viewer, deps, asked.film);
       return { ...result, actions: [toast(result.job ? texts.thinking : ''), ...result.actions] };
     }
     return { actions: [toast(''), screen(chatId, await render(name, viewer, args), kind === 'm' ? cb.message.message_id : undefined)] };

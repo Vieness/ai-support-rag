@@ -7,11 +7,12 @@
 import { createHash } from 'node:crypto';
 import { chat, config, estimateTokens, type ChatMessage, type ToolDefinition } from './lib/llm.ts';
 import { answerLanguage } from './lib/language.ts';
-import { buildContext, filmExcerpts, findFilms, searchMovies, type Hit } from './lib/search.ts';
+import { namedFilm } from './lib/named-film.ts';
+import { buildContext, filmText, findFilms, searchMovies, WHOLE_PLOT_CHARS, type Hit } from './lib/search.ts';
 
 const MAX_TOOL_ROUNDS = 3;        // after this the model must answer with what it has
 const SEARCH_BUDGET = 1100;       // tokens of plot text per search_movies result
-const FILM_BUDGET = 900;          // tokens of plot text per get_film result
+const BUTTON_PLOT_CHARS = 6500;   // a question about a known film takes one call, so it can afford more of the plot (whole for 95%)
 const MAX_ANSWER_TOKENS = 1200;   // includes hidden reasoning tokens
 // The agent must judge whether excerpts really match; 'low' effort skimmed and guessed. Override: AGENT_REASONING_EFFORT.
 const REASONING_EFFORT = process.env.AGENT_REASONING_EFFORT ?? 'medium';
@@ -60,7 +61,7 @@ const TOOLS: ToolDefinition[] = [
 
 /** Changes whenever the prompt, tools, model or limits change: cached answers of an older agent stop matching. */
 export const AGENT_VERSION = createHash('sha1')
-  .update(JSON.stringify([systemPrompt('L'), TOOLS, config.groqModel, REASONING_EFFORT, MAX_TOOL_ROUNDS, SEARCH_BUDGET, FILM_BUDGET]))
+  .update(JSON.stringify([systemPrompt('L'), TOOLS, config.groqModel, REASONING_EFFORT, MAX_TOOL_ROUNDS, SEARCH_BUDGET, WHOLE_PLOT_CHARS, BUTTON_PLOT_CHARS, filmPrompt('L')]))
   .digest('hex').slice(0, 12);
 
 function systemPrompt(language: string): string {
@@ -114,27 +115,72 @@ async function runTool(name: string, args: ToolArgs): Promise<ToolOutcome> {
   if (name === 'get_film') {
     const title = str(args.title);
     if (!title) return { text: 'Error: title is required.', films: [] };
-    const matches = (await findFilms(title, int(args.year))).filter((m) => m.indexed);
+    // All films, also those that search_movies cannot find (their plots have no vectors).
+    const matches = await findFilms(title, int(args.year));
     if (!matches.length) return { text: `No film titled "${title}" in the database.`, films: [] };
-    const exact = matches.filter((m) => m.similarity >= 1);
-    // Several films share the title (remakes): let the model choose with a year.
-    if (exact.length > 1 && !int(args.year)) {
-      return {
-        text: `Several films are titled "${title}": ${exact.map((m) => `${m.title} (${m.release_year ?? 'n/a'})`).join(', ')}. `
-          + 'Call get_film again with the year, or use the most famous one if the user did not say.',
-        films: [],
-      };
-    }
+    // Letter similarity ignores signs: "Alien³" scores 1 for "Alien", so equal titles go first.
+    const same = (m: { title: string }) => Number(m.title.toLowerCase() === title.toLowerCase());
+    const exact = matches.filter((m) => m.similarity >= 1).sort((a, b) => same(b) - same(a));
     const film = exact[0] ?? matches[0]!;
     // A loose trigram match ("The Martian" -> "Martians Go Home") would mislead: list titles instead.
-    if (film.similarity < 0.6) {
+    // Among all 42,000 titles there is nearly always a near one ("The Martins"), so films outside the index need more.
+    if (film.similarity < (film.indexed ? 0.6 : 0.75)) {
       return { text: `No film titled "${title}" in the database. Similar titles: ${matches.map((m) => `${m.title} (${m.release_year ?? 'n/a'})`).join(', ')}.`, films: [] };
     }
+    const found = await filmText(film.film_id, str(args.focus) ?? null);
+    if (!found) return { text: `No film titled "${title}" in the database.`, films: [] };
     const note = film.similarity < 1 ? `Closest title match for "${title}": ` : '';
-    const out = formatHits(await filmExcerpts(film.film_id, str(args.focus) ?? null), FILM_BUDGET);
-    return { text: `${note}${film.title} (${film.release_year ?? 'n/a'}), genres: ${film.genres.slice(0, 4).join(', ')}\n${out.text}`, films: out.films };
+    // Films with the same title (remakes): the best known one comes first, and asking "which?" would cost a whole call.
+    const others = int(args.year) ? [] : exact.slice(1).filter((m) => same(m) === same(film)).map((m) => m.release_year ?? 'n/a');
+    const remakes = others.length ? `\nOther films with this title: ${others.join(', ')}. Call get_film with the year only if the question is about one of them.` : '';
+    return {
+      text: `${note}${film.title} (${film.release_year ?? 'n/a'}), genres: ${film.genres.slice(0, 4).join(', ')}${remakes}\n${found.text}`,
+      films: [film.title],
+    };
   }
   return { text: `Error: unknown tool ${name}.`, films: [] };
+}
+
+// ---------- a question about a known film ----------
+
+function filmPrompt(language: string): string {
+  return `You answer a question about one film using ONLY the plot text given, never your own memory.
+Rules:
+- Answer in ${language}, in 2-4 sentences. Start with the film title exactly as given (in English) with its year, in bold.
+- Include what matters most for the question. For an ending: the last events in the order they happen and what becomes of
+  the main characters (if someone dies, say who); do not list the cast. For characters: who they are, one short phrase
+  each, at most six.
+- If the plot text does not contain the answer, say so. Do not invent details.
+- No closing remarks.`;
+}
+
+/**
+ * For the buttons under a film: which film it is is already known, so there is nothing to search for and one model
+ * call is enough instead of two or three.
+ */
+export async function answerAboutFilm(filmId: number, question: string, focus: string, opts: Pick<AgentOptions, 'onStep'> = {}): Promise<AgentTrace> {
+  const film = await filmText(filmId, focus, BUTTON_PLOT_CHARS, 5);
+  if (!film) throw new Error(`no film ${filmId}`);
+  opts.onStep?.({ kind: 'film', title: film.title });
+  const history: ChatMessage[] = [
+    { role: 'system', content: filmPrompt(answerLanguage(question)) },
+    { role: 'user', content: `${film.title} (${film.release_year ?? 'n/a'})\nPlot: ${film.text}\n\nQuestion: ${question}` },
+  ];
+  const t0 = performance.now();
+  const res = await chat(history, {
+    reasoningEffort: REASONING_EFFORT, maxTokens: MAX_ANSWER_TOKENS, onRetry: (sec) => opts.onStep?.({ kind: 'wait', sec }),
+  });
+  return {
+    answer: plainSpaces(res.message.content ?? '').trim(),
+    steps: 1,
+    toolCalls: [{ name: 'film_text', args: { film_id: filmId, focus }, ms: Math.round(performance.now() - t0), resultTokens: estimateTokens(film.text), films: [film.title] }],
+    usage: {
+      input: res.usage.prompt_tokens, output: res.usage.completion_tokens,
+      reasoning: res.usage.completion_tokens_details?.reasoning_tokens ?? 0,
+    },
+    citedFilms: [film.title],
+    history: [...history, res.message],
+  };
 }
 
 // ---------- loop ----------
@@ -185,7 +231,28 @@ export async function runAgent(question: string, opts: AgentOptions = {}): Promi
   const system = systemPrompt(answerLanguage(question)) + (opts.history?.length ? CONVERSATION_RULES : '');
   const earlier = (opts.history ?? []).filter((m) => m.role === 'user' || (m.role === 'assistant' && m.content && !m.tool_calls));
 
-  for (let round = 0; ; round++) {
+  const useTool = async (id: string, name: string, args: ToolArgs): Promise<void> => {
+    const title = name === 'get_film' ? str(args.title) : undefined;
+    step(title ? { kind: 'film', title } : { kind: 'search' });
+    const t0 = performance.now();
+    const out = await runTool(name, args);
+    const ms = Math.round(performance.now() - t0);
+    out.films.forEach((f) => seenFilms.add(f));
+    const resultTokens = estimateTokens(out.text);
+    trace.toolCalls.push({ name, args, ms, resultTokens, films: out.films });
+    log(`  → ${name}(${JSON.stringify(args)})  ${ms} ms, ~${resultTokens} tokens: ${out.films.join(' | ') || 'nothing'}`);
+    history.push({ role: 'tool', tool_call_id: id, content: out.text });
+  };
+
+  // The question names a film we have: make the obvious first call ourselves. The model can still use its tools.
+  const named = await namedFilm(question);
+  if (named) {
+    const id = 'call_named_film';
+    history.push({ role: 'assistant', content: null, tool_calls: [{ id, type: 'function', function: { name: 'get_film', arguments: JSON.stringify(named) } }] });
+    await useTool(id, 'get_film', { ...named });
+  }
+
+  for (let round = named ? 1 : 0; ; round++) {
     const mustAnswer = round >= MAX_TOOL_ROUNDS;
     step({ kind: round === 0 ? 'start' : 'check' });
     // Out of rounds: Groq rejects a reply that is a tool call (HTTP 400) even with tool_choice 'none', and the model
@@ -237,16 +304,7 @@ export async function runAgent(question: string, opts: AgentOptions = {}): Promi
       } catch {
         args = {};
       }
-      const title = call.function.name === 'get_film' ? str(args.title) : undefined;
-      step(title ? { kind: 'film', title } : { kind: 'search' });
-      const t0 = performance.now();
-      const out = await runTool(call.function.name, args);
-      const ms = Math.round(performance.now() - t0);
-      out.films.forEach((f) => seenFilms.add(f));
-      const resultTokens = estimateTokens(out.text);
-      trace.toolCalls.push({ name: call.function.name, args, ms, resultTokens, films: out.films });
-      log(`  → ${call.function.name}(${JSON.stringify(args)})  ${ms} ms, ~${resultTokens} tokens: ${out.films.join(' | ') || 'nothing'}`);
-      history.push({ role: 'tool', tool_call_id: call.id, content: out.text });
+      await useTool(call.id, call.function.name, args);
     }
   }
 
