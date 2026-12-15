@@ -3,6 +3,8 @@ backups/*
 !backups/.gitkeep
 node_modules/
 *.log
+logs/*
+!logs/.gitkeep
 
 # downloaded datasets (re-download with the scripts)
 data/

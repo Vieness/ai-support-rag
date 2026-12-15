@@ -1,0 +1,322 @@
+{
+  "id": "moviebotwf000001",
+  "name": "Movie bot (Telegram → movie-agent)",
+  "active": false,
+  "settings": { "executionOrder": "v1", "saveManualExecutions": true },
+  "nodes": [
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000001",
+      "name": "Telegram update",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300],
+      "webhookId": "5f1c7b52-8b3c-4f4c-9d2a-6a1e2b3c4d01",
+      "parameters": { "updates": ["message", "callback_query"], "additionalFields": {} },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000002",
+      "name": "Rules: access, limits, cache",
+      "onError": "continueErrorOutput",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [240, 300],
+      "parameters": {
+        "method": "POST",
+        "url": "http://movie-agent:8787/telegram",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": { "timeout": 45000 }
+      },
+      "credentials": { "httpHeaderAuth": { "id": "movieagentkey001", "name": "movie-agent API key" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000003",
+      "name": "Replies now",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [480, 180],
+      "parameters": { "fieldToSplitOut": "actions", "options": {} }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000004",
+      "name": "Question accepted?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [480, 420],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "loose", "version": 2 },
+          "conditions": [
+            {
+              "id": "c1a5e0f2-0000-4000-8000-000000000001",
+              "leftValue": "={{ $json.job ? $json.job.id : '' }}",
+              "rightValue": "",
+              "operator": { "type": "string", "operation": "notEmpty", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000005",
+      "name": "Typing…",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [720, 420],
+      "parameters": { "operation": "sendChatAction", "chatId": "={{ $json.job.chat_id }}", "action": "typing" },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000006",
+      "name": "Agent answers",
+      "onError": "continueErrorOutput",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 420],
+      "parameters": {
+        "method": "POST",
+        "url": "http://movie-agent:8787/ask",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ job_id: $('Question accepted?').item.json.job.id }) }}",
+        "options": { "timeout": 300000 }
+      },
+      "credentials": { "httpHeaderAuth": { "id": "movieagentkey001", "name": "movie-agent API key" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000007",
+      "name": "Answer replies",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [1200, 420],
+      "parameters": { "fieldToSplitOut": "actions", "options": {} }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000008",
+      "name": "Route by kind",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1440, 300],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  { "id": "r1", "leftValue": "={{ $json.kind }}", "rightValue": "text", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "text"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  { "id": "r2", "leftValue": "={{ $json.kind }}", "rightValue": "approval", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "approval"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  { "id": "r3", "leftValue": "={{ $json.kind }}", "rightValue": "answer_callback", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "button pressed"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+                "conditions": [
+                  { "id": "r4", "leftValue": "={{ $json.kind }}", "rightValue": "edit", "operator": { "type": "string", "operation": "equals" } }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "edit"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000009",
+      "name": "Send text",
+      "onError": "continueErrorOutput",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1700, 120],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": { "appendAttribution": false, "parse_mode": "HTML", "disable_web_page_preview": true }
+      },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000010",
+      "name": "Ask admin to approve",
+      "onError": "continueErrorOutput",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1700, 260],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  { "text": "✅ Схвалити", "additionalFields": { "callback_data": "={{ $json.approve_data }}" } },
+                  { "text": "❌ Відхилити", "additionalFields": { "callback_data": "={{ $json.deny_data }}" } }
+                ]
+              }
+            }
+          ]
+        },
+        "additionalFields": { "appendAttribution": false, "parse_mode": "HTML" }
+      },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000011",
+      "name": "Answer button press",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1700, 400],
+      "parameters": {
+        "resource": "callback",
+        "queryId": "={{ $json.callback_query_id }}",
+        "additionalFields": { "text": "={{ $json.text }}" }
+      },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000012",
+      "name": "Edit admin message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1700, 540],
+      "parameters": {
+        "operation": "editMessageText",
+        "chatId": "={{ $json.chat_id }}",
+        "messageId": "={{ $json.message_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": { "parse_mode": "HTML" }
+      },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000013",
+      "name": "Agent is down: tell the user",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1200, 680],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "chatId": "={{ ($('Telegram update').first().json.message || $('Telegram update').first().json.callback_query).from.id }}",
+        "text": "⚠️ Не вдалося відповісти. Не працює: сервіс агента.\nСпробуйте пізніше, а якщо не допоможе, зверніться до адміна.",
+        "additionalFields": { "appendAttribution": false }
+      },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000014",
+      "name": "Once per hour",
+      "type": "n8n-nodes-base.removeDuplicates",
+      "typeVersion": 2,
+      "position": [1200, 860],
+      "parameters": {
+        "operation": "removeItemsSeenInPreviousExecutions",
+        "logic": "removeItemsWithAlreadySeenKeyValues",
+        "dedupeValue": "={{ $now.toFormat('yyyy-MM-dd HH') }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000015",
+      "name": "Agent is down: tell the admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1440, 860],
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "chatId": "__ADMIN_TELEGRAM_ID__",
+        "text": "🔴 Бот фільмів: збій\n\nНе відповідає сервіс movie-agent.\n→ docker compose up -d movie-agent\n→ npm run bot:doctor",
+        "additionalFields": { "appendAttribution": false }
+      },
+      "credentials": { "telegramApi": { "id": "__TELEGRAM_CREDENTIAL_ID__", "name": "__TELEGRAM_CREDENTIAL_NAME__" } }
+    },
+    {
+      "id": "7d0b6a0e-1d1c-4a51-9a39-000000000016",
+      "name": "Report undelivered reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1960, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "http://movie-agent:8787/undelivered",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $('Route by kind').item.json.chat_id, text: $('Route by kind').item.json.text, error: $json.error?.description || $json.error?.message || $json.error }) }}",
+        "options": { "timeout": 30000 }
+      },
+      "credentials": { "httpHeaderAuth": { "id": "movieagentkey001", "name": "movie-agent API key" } }
+    }
+  ],
+  "connections": {
+    "Send text": { "main": [[], [{ "node": "Report undelivered reply", "type": "main", "index": 0 }]] },
+    "Ask admin to approve": { "main": [[], [{ "node": "Report undelivered reply", "type": "main", "index": 0 }]] },
+    "Telegram update": { "main": [[{ "node": "Rules: access, limits, cache", "type": "main", "index": 0 }]] },
+    "Rules: access, limits, cache": {
+      "main": [[
+        { "node": "Replies now", "type": "main", "index": 0 },
+        { "node": "Question accepted?", "type": "main", "index": 0 }
+      ], [
+        { "node": "Agent is down: tell the user", "type": "main", "index": 0 },
+        { "node": "Once per hour", "type": "main", "index": 0 }
+      ]]
+    },
+    "Once per hour": { "main": [[{ "node": "Agent is down: tell the admin", "type": "main", "index": 0 }]] },
+    "Replies now": { "main": [[{ "node": "Route by kind", "type": "main", "index": 0 }]] },
+    "Question accepted?": { "main": [[{ "node": "Typing…", "type": "main", "index": 0 }], []] },
+    "Typing…": { "main": [[{ "node": "Agent answers", "type": "main", "index": 0 }]] },
+    "Agent answers": {
+      "main": [[{ "node": "Answer replies", "type": "main", "index": 0 }], [
+        { "node": "Agent is down: tell the user", "type": "main", "index": 0 },
+        { "node": "Once per hour", "type": "main", "index": 0 }
+      ]]
+    },
+    "Answer replies": { "main": [[{ "node": "Route by kind", "type": "main", "index": 0 }]] },
+    "Route by kind": {
+      "main": [
+        [{ "node": "Send text", "type": "main", "index": 0 }],
+        [{ "node": "Ask admin to approve", "type": "main", "index": 0 }],
+        [{ "node": "Answer button press", "type": "main", "index": 0 }],
+        [{ "node": "Edit admin message", "type": "main", "index": 0 }]
+      ]
+    }
+  }
+}

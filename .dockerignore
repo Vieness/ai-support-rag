@@ -1,0 +1,14 @@
+# Keep the movie-agent build context small and free of secrets.
+.env
+.env.*
+!.env.example
+.git
+node_modules
+data
+backups
+logs
+evals/movies/runs
+appsmith
+infra
+n8n
+kb

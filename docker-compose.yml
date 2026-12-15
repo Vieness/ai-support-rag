@@ -2,7 +2,7 @@ name: support-ai
 
 # Usage:
 #   docker compose up -d                      # core stack
-#   docker compose --profile tunnel up -d     # + Cloudflare quick tunnel for Telegram webhooks
+#   docker compose --profile tunnel up -d     # + webhook proxy and ngrok tunnel (npm run bot:tunnel)
 # All ports are bound to 127.0.0.1 only — nothing is exposed to the LAN.
 
 x-n8n-env: &n8n-env
@@ -182,16 +182,65 @@ services:
     volumes:
       - ./scripts/backup.sh:/scripts/backup.sh:ro
       - ./backups:/backups
+      - ./logs:/logs   # backup.status for the monitor
     depends_on:
       postgres: { condition: service_healthy }
 
-  tunnel:
-    image: cloudflare/cloudflared:2026.10.7
+  # Movie agent for the Telegram bot: access rules, limits, answer cache, agent runs.
+  # No published port: only n8n (same docker network) calls it, with the X-Api-Key header.
+  movie-agent:
+    build:
+      context: .
+      dockerfile: docker/movie-agent/Dockerfile
+    image: support-ai/movie-agent:local
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      SUPPORT_APP_PASSWORD: ${SUPPORT_APP_PASSWORD}
+      SUPPORT_AGENT_PASSWORD: ${SUPPORT_AGENT_PASSWORD}
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      GROQ_REASONING_EFFORT: ${GROQ_REASONING_EFFORT:-low}
+      MOVIE_AGENT_API_KEY: ${MOVIE_AGENT_API_KEY}
+      ADMIN_TELEGRAM_ID: ${ADMIN_TELEGRAM_ID:-}
+      BOT_DAILY_TOKENS: ${BOT_DAILY_TOKENS:-150000}
+      BOT_USER_DAILY_TOKENS: ${BOT_USER_DAILY_TOKENS:-30000}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}   # outage alerts to the admin, independent of n8n
+      NGROK_DOMAIN: ${NGROK_DOMAIN:-}
+      BOT_LOG_DIR: /app/logs
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS}
+      TZ: ${TZ}
+    volumes:
+      - ./logs:/app/logs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Ollama on the host
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # Public entry for Telegram: passes only /webhook/* to n8n (never the editor).
+  webhook-proxy:
+    image: caddy:2.10.2-alpine
     profiles: ["tunnel"]
     restart: unless-stopped
-    command: tunnel --no-autoupdate --url http://n8n:5678
+    volumes:
+      - ./docker/webhook-proxy/Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:
       n8n: { condition: service_healthy }
+
+  # ngrok with a fixed (free static) domain: the public address never changes, so Telegram is told
+  # it once. Authtoken and domain come from .env (ngrok dashboard → Your Authtoken / Domains).
+  tunnel:
+    image: ngrok/ngrok:3.39.14-alpine
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: http webhook-proxy:80 --url https://${NGROK_DOMAIN:-} --log stdout
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN:-}
+    depends_on:
+      - webhook-proxy
 
 volumes:
   pg_data:

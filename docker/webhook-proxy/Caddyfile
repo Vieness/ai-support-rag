@@ -1,0 +1,19 @@
+# The ngrok tunnel reaches n8n only through this proxy, which passes production webhooks
+# (/webhook/...) and nothing else: the editor, REST API and test webhooks stay private.
+{
+	admin off
+	auto_https off
+}
+
+:80 {
+	@webhooks path /webhook/*
+	handle @webhooks {
+		request_body {
+			max_size 1MB
+		}
+		reverse_proxy n8n:5678
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

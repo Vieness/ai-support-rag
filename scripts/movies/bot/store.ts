@@ -1,0 +1,221 @@
+// Bot data in Postgres (role support_app): users, request log with limits and budgets, answer cache, shared state.
+// Limits are computed from the request log, so they survive restarts and need no extra store.
+import { db, transaction } from '../../lib/db.ts';
+import { toVectorLiteral } from '../lib/llm.ts';
+import { botConfig } from './config.ts';
+import { log } from './log.ts';
+
+export type UserStatus = 'pending' | 'approved' | 'denied' | 'banned';
+export type Outcome = 'answered' | 'cached' | 'limited' | 'budget' | 'error';
+
+export interface BotUser {
+  tg_id: number;
+  username: string | null;
+  first_name: string | null;
+  status: UserStatus;
+  reminded: boolean;
+}
+
+const pool = () => db('support_app');
+const KYIV_MIDNIGHT = `(date_trunc('day', now() AT TIME ZONE '${botConfig.timeZone}') AT TIME ZONE '${botConfig.timeZone}')`;
+const NEXT_KYIV_MIDNIGHT = `((date_trunc('day', now() AT TIME ZONE '${botConfig.timeZone}') + interval '1 day') AT TIME ZONE '${botConfig.timeZone}')`;
+/** Requests that count toward the flood limits: refused ones don't, or spam would extend its own lockout. */
+const COUNTED = `outcome IN ('answered', 'cached', 'error')`;
+
+// ---------- users ----------
+
+export async function getUser(tgId: number): Promise<BotUser | undefined> {
+  const { rows } = await pool().query<BotUser>(
+    'SELECT tg_id::float8 AS tg_id, username, first_name, status, reminded FROM movies.bot_users WHERE tg_id = $1', [tgId]);
+  return rows[0];
+}
+
+/** Creates the user on first contact; returns the row and whether it was just created. */
+export async function upsertUser(
+  tgId: number, username: string | undefined, firstName: string | undefined, status: UserStatus = 'pending',
+): Promise<{ user: BotUser; created: boolean }> {
+  const { rows } = await pool().query<BotUser & { created: boolean }>(
+    `INSERT INTO movies.bot_users (tg_id, username, first_name, status) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (tg_id) DO UPDATE SET username = EXCLUDED.username, first_name = EXCLUDED.first_name
+     RETURNING tg_id::float8 AS tg_id, username, first_name, status, reminded, (xmax = 0) AS created`,
+    [tgId, username ?? null, firstName ?? null, status]);
+  const { created, ...user } = rows[0]!;
+  return { user, created };
+}
+
+export async function setStatus(tgId: number, status: UserStatus, decidedBy?: number): Promise<BotUser | undefined> {
+  const { rows } = await pool().query<BotUser>(
+    `UPDATE movies.bot_users SET status = $2, decided_at = now(), decided_by = $3, reminded = false
+      WHERE tg_id = $1 RETURNING tg_id::float8 AS tg_id, username, first_name, status, reminded`,
+    [tgId, status, decidedBy ?? null]);
+  return rows[0];
+}
+
+export async function markReminded(tgId: number): Promise<void> {
+  await pool().query('UPDATE movies.bot_users SET reminded = true WHERE tg_id = $1', [tgId]);
+}
+
+/** Latest users first, for the admin's /users. */
+export async function listUsers(limit = 20): Promise<BotUser[]> {
+  const { rows } = await pool().query<BotUser>(
+    `SELECT tg_id::float8 AS tg_id, username, first_name, status, reminded FROM movies.bot_users
+      ORDER BY (status = 'pending') DESC, created_at DESC LIMIT $1`, [limit]);
+  return rows;
+}
+
+/** A denied user applies again. Returns undefined, or the time from which it is allowed. */
+export async function reapply(tgId: number): Promise<Date | undefined> {
+  const { rows } = await pool().query<{ allowed_at: Date; due: boolean }>(
+    `SELECT decided_at + make_interval(hours => $2) AS allowed_at, decided_at + make_interval(hours => $2) <= now() AS due
+       FROM movies.bot_users WHERE tg_id = $1`, [tgId, botConfig.reapplyHours]);
+  const r = rows[0];
+  if (r && !r.due) return r.allowed_at;
+  await pool().query(
+    "UPDATE movies.bot_users SET status = 'pending', reminded = false, decided_at = NULL, decided_by = NULL WHERE tg_id = $1 AND status = 'denied'",
+    [tgId]);
+  return undefined;
+}
+
+// ---------- limits ----------
+
+export type Gate =
+  | { ok: true }
+  | { ok: false; reason: 'busy' | 'silent' }
+  | { ok: false; reason: 'too_soon' | 'hour_limit' | 'user_tokens'; until: Date }
+  | { ok: false; reason: 'global_tokens'; until: Date; source: 'budget' | 'groq' };
+
+/**
+ * Checks every limit for one question and, when it passes, marks the user busy (one question at a time).
+ * Runs under a row lock on the user, so two messages sent at once cannot both pass.
+ */
+export async function acquire(tgId: number, { exempt = false } = {}): Promise<Gate> {
+  return transaction('support_app', async (c) => {
+    const { rows: [u] } = await c.query<{ busy: boolean }>(
+      `SELECT busy_since IS NOT NULL AND busy_since > now() - make_interval(secs => $2) AS busy
+         FROM movies.bot_users WHERE tg_id = $1 FOR UPDATE`, [tgId, botConfig.busyTimeoutSec]);
+    if (u?.busy) return { ok: false, reason: 'busy' } as const;
+
+    const { rows: [s] } = await c.query<{
+      last: Date | null; hour_count: number; hour_oldest: Date | null; user_tokens: number; global_tokens: number;
+      next_midnight: Date; last_refused: Date | null; groq_until: Date | null;
+    }>(
+      `SELECT (SELECT max(created_at) FROM movies.bot_requests WHERE tg_id = $1 AND ${COUNTED}) AS last,
+              (SELECT count(*)::int FROM movies.bot_requests WHERE tg_id = $1 AND ${COUNTED}
+                  AND created_at > now() - interval '1 hour') AS hour_count,
+              (SELECT min(created_at) FROM movies.bot_requests WHERE tg_id = $1 AND ${COUNTED}
+                  AND created_at > now() - interval '1 hour') AS hour_oldest,
+              (SELECT coalesce(sum(tokens_in + tokens_out), 0)::int FROM movies.bot_requests
+                WHERE tg_id = $1 AND created_at >= ${KYIV_MIDNIGHT}) AS user_tokens,
+              (SELECT coalesce(sum(tokens_in + tokens_out), 0)::int FROM movies.bot_requests
+                WHERE created_at >= ${KYIV_MIDNIGHT}) AS global_tokens,
+              ${NEXT_KYIV_MIDNIGHT} AS next_midnight,
+              (SELECT max(created_at) FROM movies.bot_requests WHERE tg_id = $1 AND outcome IN ('limited', 'budget')) AS last_refused,
+              (SELECT value::timestamptz FROM movies.bot_state WHERE key = 'groq_blocked_until') AS groq_until`,
+      [tgId]);
+    if (!s) throw new Error('limits query returned no row');
+    const now = Date.now();
+    const plus = (d: Date, sec: number) => new Date(d.getTime() + sec * 1000);
+
+    let gate: Gate | undefined;
+    if (s.groq_until && s.groq_until.getTime() > now) gate = { ok: false, reason: 'global_tokens', until: s.groq_until, source: 'groq' };
+    else if (s.global_tokens + botConfig.reserveTokens > botConfig.dailyTokens) {
+      gate = { ok: false, reason: 'global_tokens', until: s.next_midnight, source: 'budget' };
+    } else if (!exempt) {
+      if (s.last && plus(s.last, botConfig.minIntervalSec).getTime() > now) {
+        gate = { ok: false, reason: 'too_soon', until: plus(s.last, botConfig.minIntervalSec) };
+      } else if (s.hour_count >= botConfig.perHour && s.hour_oldest) {
+        gate = { ok: false, reason: 'hour_limit', until: plus(s.hour_oldest, 3600) };
+      } else if (s.user_tokens + botConfig.reserveTokens > botConfig.userDailyTokens) {
+        gate = { ok: false, reason: 'user_tokens', until: s.next_midnight };
+      }
+    }
+    if (gate) {
+      // Tell a flooding user once per interval, not on every message.
+      if (s.last_refused && plus(s.last_refused, botConfig.minIntervalSec).getTime() > now) return { ok: false, reason: 'silent' } as const;
+      return gate;
+    }
+    await c.query('UPDATE movies.bot_users SET busy_since = now() WHERE tg_id = $1', [tgId]);
+    return { ok: true } as const;
+  });
+}
+
+export async function release(tgId: number): Promise<void> {
+  await pool().query('UPDATE movies.bot_users SET busy_since = NULL WHERE tg_id = $1', [tgId]);
+}
+
+export async function logRequest(r: {
+  tgId: number; question: string; outcome: Outcome; answer?: string; tokensIn?: number; tokensOut?: number;
+  ms?: number; cacheId?: number; error?: string;
+}): Promise<void> {
+  await pool().query(
+    `INSERT INTO movies.bot_requests (tg_id, question, answer, outcome, tokens_in, tokens_out, ms, cache_id, error)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [r.tgId, r.question, r.answer ?? null, r.outcome, r.tokensIn ?? 0, r.tokensOut ?? 0, r.ms ?? null, r.cacheId ?? null,
+      r.error?.slice(0, 1000) ?? null]);
+  log('INFO', 'request', `user ${r.tgId} ${r.outcome}, ${(r.tokensIn ?? 0) + (r.tokensOut ?? 0)} tokens, ${r.ms ?? 0} ms`);
+}
+
+export async function setGroqBlockedUntil(until: Date): Promise<void> {
+  await pool().query(
+    `INSERT INTO movies.bot_state (key, value) VALUES ('groq_blocked_until', $1)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [until.toISOString()]);
+}
+
+// ---------- cache ----------
+
+/** Same question regardless of case, spacing and punctuation. */
+export const normalizeQuestion = (q: string) =>
+  q.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+export interface CacheHit { id: number; answer: string; distance: number }
+
+export async function findCached(
+  version: string, language: string, norm: string, embedding: number[] | undefined,
+): Promise<CacheHit | undefined> {
+  const exact = await pool().query<CacheHit>(
+    `SELECT id::float8 AS id, answer, 0::float8 AS distance FROM movies.answer_cache
+      WHERE agent_version = $1 AND language = $2 AND question_norm = $3`, [version, language, norm]);
+  if (exact.rows[0]) return exact.rows[0];
+  if (!embedding) return undefined;
+  const near = await pool().query<CacheHit>(
+    `SELECT id::float8 AS id, answer, (embedding <=> $3::vector)::float8 AS distance FROM movies.answer_cache
+      WHERE agent_version = $1 AND language = $2 ORDER BY embedding <=> $3::vector LIMIT 1`,
+    [version, language, toVectorLiteral(embedding)]);
+  const hit = near.rows[0];
+  return hit && hit.distance <= botConfig.cacheMaxDistance ? hit : undefined;
+}
+
+export async function touchCache(id: number): Promise<void> {
+  await pool().query('UPDATE movies.answer_cache SET hits = hits + 1, last_hit_at = now() WHERE id = $1', [id]);
+}
+
+export async function saveCache(c: {
+  version: string; language: string; norm: string; embedding: number[]; answer: string; films: string[];
+}): Promise<number> {
+  const { rows } = await pool().query<{ id: number }>(
+    `INSERT INTO movies.answer_cache (agent_version, language, question_norm, embedding, answer, films)
+     VALUES ($1, $2, $3, $4::vector, $5, $6)
+     ON CONFLICT (agent_version, language, question_norm) DO UPDATE SET answer = EXCLUDED.answer, films = EXCLUDED.films
+     RETURNING id::float8 AS id`,
+    [c.version, c.language, c.norm, toVectorLiteral(c.embedding), c.answer, c.films]);
+  return rows[0]!.id;
+}
+
+// ---------- stats ----------
+
+export async function todayStats(): Promise<{
+  users: number; pending: number; requests: number; answered: number; cached: number; refused: number; errors: number; tokens: number;
+}> {
+  const { rows } = await pool().query(
+    `SELECT (SELECT count(*)::int FROM movies.bot_users WHERE status = 'approved') AS users,
+            (SELECT count(*)::int FROM movies.bot_users WHERE status = 'pending') AS pending,
+            count(*)::int AS requests,
+            count(*) FILTER (WHERE outcome = 'answered')::int AS answered,
+            count(*) FILTER (WHERE outcome = 'cached')::int AS cached,
+            count(*) FILTER (WHERE outcome IN ('limited', 'budget'))::int AS refused,
+            count(*) FILTER (WHERE outcome = 'error')::int AS errors,
+            coalesce(sum(tokens_in + tokens_out), 0)::int AS tokens
+       FROM movies.bot_requests WHERE created_at >= ${KYIV_MIDNIGHT}`);
+  return rows[0];
+}
+
