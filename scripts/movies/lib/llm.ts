@@ -95,10 +95,25 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Groq asks to wait longer than is worth waiting: its daily token/request limit, not the per-minute one. */
 export class RateLimitError extends Error {
   readonly retryAfterSec: number;
+  /** Which daily limit: the free tier counts requests as well as tokens. */
+  readonly limit: 'requests' | 'tokens';
   constructor(retryAfterSec: number, detail: string) {
     super(`Groq rate limit: retry in ${retryAfterSec}s. ${detail}`);
     this.retryAfterSec = retryAfterSec;
+    this.limit = /requests per day|\(RPD\)/i.test(detail) ? 'requests' : 'tokens';
   }
+}
+
+export interface RequestQuota { left: number; limit: number }
+let quota: RequestQuota | undefined;
+/** Requests to the model left for the day, as Groq reported with its last answer. Unknown until the first one. */
+export const requestQuota = (): RequestQuota | undefined => quota;
+
+/** Groq's "requests" headers are per day (its "tokens" headers are per minute). */
+function readQuota(headers: Headers): void {
+  const limit = Number(headers.get('x-ratelimit-limit-requests'));
+  const left = headers.get('x-ratelimit-remaining-requests');
+  if (limit > 0 && left !== null && Number.isFinite(Number(left))) quota = { left: Number(left), limit };
 }
 
 const MAX_WAIT_SEC = 60;
@@ -129,7 +144,7 @@ export async function chat(messages: ChatMessage[], opts: ChatOptions = {}): Pro
     headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  }).catch((e: Error & { cause?: { code?: string } }) => {
+  }).then((r) => { readQuota(r.headers); return r; }).catch((e: Error & { cause?: { code?: string } }) => {
     if (e.name === 'TimeoutError') throw new Error(`Groq did not answer in ${REQUEST_TIMEOUT_MS / 1000} s`);
     throw new Error(`Groq is not reachable (${e.cause?.code ?? e.message})`);
   });

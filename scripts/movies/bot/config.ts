@@ -13,11 +13,20 @@ export const botConfig = {
   /** All users together per day (Groq free tier also has its own daily cap; keep this below it). */
   dailyTokens: num(env.BOT_DAILY_TOKENS, 150_000),
   userDailyTokens: num(env.BOT_USER_DAILY_TOKENS, 30_000),
+  /** Calls to the model per user and day: Groq's free tier allows 100 for everyone, a question takes 1-4. */
+  userDailyRequests: num(env.BOT_USER_DAILY_REQUESTS, 30),
+  /** The admin is warned when this share of Groq's daily requests is left. */
+  lowRequestsShare: 0.2,
   /** A question is refused unless this many tokens are left: one agent run costs 2–8k. */
   reserveTokens: 8_000,
 
   /** A denied user may apply again after this long (a banned one never). */
   reapplyHours: 24,
+
+  /** Messages and button presses per user, menus included: they cost no tokens, but they do load the database. */
+  updatesPerMinute: num(env.BOT_UPDATES_PER_MINUTE, 30),
+  /** New requests for access shown to the admin; the rest wait in /users. */
+  applicationsPerHour: num(env.BOT_APPLICATIONS_PER_HOUR, 10),
 
   minIntervalSec: 15,
   perHour: 10,

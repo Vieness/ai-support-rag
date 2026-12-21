@@ -5,11 +5,12 @@
 // "typing…" and then calls /ask with that id. Everything else is answered immediately.
 import { randomUUID } from 'node:crypto';
 import type { AgentStep } from '../agent-core.ts';
-import { RateLimitError } from '../lib/llm.ts';
+import { RateLimitError, requestQuota, type RequestQuota } from '../lib/llm.ts';
 import { answerLanguage } from '../lib/language.ts';
 import { botConfig } from './config.ts';
 import { dependsOnContext } from './context.ts';
-import { sendToAdmin, shouldTell, shouldTellTokens, telegramApi } from './alerts.ts';
+import { sendToAdmin, shouldTell, shouldTellLimit, shouldTellTokens, telegramApi } from './alerts.ts';
+import { createLimiter } from './flood.ts';
 import { log } from './log.ts';
 import { answerButtons, buttonQuestion, commandSection, render, type Button, type Screen, type Viewer } from './menu.ts';
 import { classify } from './problems.ts';
@@ -45,6 +46,8 @@ export interface AgentResult {
   usage: { input: number; output: number };
   toolCalls: unknown[];
   citedFilms: string[];
+  /** Calls to the model. */
+  steps?: number;
 }
 
 export type Progress = AgentStep | { kind: 'queue' };
@@ -56,6 +59,7 @@ export interface Deps {
   /** A question from a button under a film: the film is known, so no search is needed. */
   aboutFilm: (filmId: number, question: string, focus: string, onStep: (step: AgentStep) => void) => Promise<AgentResult>;
   statusLine?: (chatId: number) => StatusLine;
+  quota?: () => RequestQuota | undefined;
   embed: (text: string) => Promise<number[]>;
   agentVersion: string;
 }
@@ -85,8 +89,38 @@ function failed(stage: string, e: unknown, chatId: number, tgId: number): Action
   return actions;
 }
 
-/** Tokens ran out: the user learns until when; the admin hears about each such period once. */
-function outOfTokens(chatId: number, tgId: number, until: Date, source: 'budget' | 'groq'): Action[] {
+const updates = createLimiter(botConfig.updatesPerMinute, 60_000);
+const applications = createLimiter(botConfig.applicationsPerHour, 3600_000);
+
+/** A new request for access. The admin sees a limited number an hour: many fake accounts could bury the chat. */
+function application(from: TgUser): Action[] {
+  const adminId = botConfig.adminId!;
+  const verdict = applications.hit('all');
+  if (verdict === 'ok') {
+    return [{
+      kind: 'approval', chat_id: adminId, text: texts.approvalRequest(fullName(from), from.username, from.id),
+      approve_data: `approve:${from.id}`, deny_data: `deny:${from.id}`,
+    }];
+  }
+  if (verdict === 'over') return [];
+  log('WARN', 'access', `more than ${botConfig.applicationsPerHour} requests for access in an hour, the rest are only in /users`);
+  return [text(adminId, texts.manyApplications)];
+}
+
+/** Warns before Groq's daily requests run out. */
+function lowRequests(quota: RequestQuota | undefined): Action[] {
+  if (!quota || quota.left > quota.limit * botConfig.lowRequestsShare || !shouldTellLimit('requests_low')) return [];
+  log('WARN', 'limits', `Groq requests are running out: ${quota.left} of ${quota.limit} a day left`);
+  return botConfig.adminId ? [text(botConfig.adminId, texts.requestsLow(quota.left, quota.limit))] : [];
+}
+
+/** Tokens or requests ran out: the user learns until when; the admin hears about each such period once. */
+function outOfTokens(chatId: number, tgId: number, until: Date, source: store.LimitSource): Action[] {
+  if (source === 'requests') {
+    const actions = [text(chatId, texts.globalRequests(until))];
+    if (botConfig.adminId && tgId !== botConfig.adminId && shouldTellLimit('requests_out')) actions.push(text(botConfig.adminId, texts.requestsOut(until)));
+    return actions;
+  }
   const actions = [text(chatId, texts.globalTokens(until))];
   if (botConfig.adminId && shouldTellTokens(until)) {
     log('WARN', 'tokens', `${source === 'budget' ? 'daily budget used up' : 'Groq limit reached'}, available again ${until.toISOString()}`);
@@ -108,6 +142,16 @@ export async function handleUpdate(update: TgUpdate, deps: Deps): Promise<Update
 }
 
 async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult> {
+  const sender = (update.message ?? update.callback_query)?.from;
+  if (sender && sender.id !== botConfig.adminId) {
+    const verdict = updates.hit(sender.id); // before anything touches the database
+    if (verdict === 'first_over') log('WARN', 'flood', `user ${sender.id}: more than ${botConfig.updatesPerMinute} actions a minute`);
+    if (verdict !== 'ok') {
+      // A press must be answered, or its button keeps spinning.
+      if (update.callback_query) return { actions: [{ kind: 'answer_callback', callback_query_id: update.callback_query.id, text: texts.tooMany }] };
+      return { actions: verdict === 'first_over' && update.message?.chat.type === 'private' ? [text(update.message.chat.id, texts.tooMany)] : [] };
+    }
+  }
   if (update.callback_query) return handleCallback(update.callback_query, deps);
   const msg = update.message;
   // Private chats with a real person only: groups, channels and other bots are ignored without a word.
@@ -134,11 +178,7 @@ async function processUpdate(update: TgUpdate, deps: Deps): Promise<UpdateResult
     if (applies) {
       return {
         actions: [
-          text(chatId, texts.requestSent),
-          {
-            kind: 'approval', chat_id: botConfig.adminId, text: texts.approvalRequest(fullName(from), from.username, from.id),
-            approve_data: `approve:${from.id}`, deny_data: `deny:${from.id}`,
-          },
+          text(chatId, texts.requestSent), ...application(from),
         ],
       };
     }
@@ -173,9 +213,9 @@ async function askAgent(question: string, chatId: number, { tgId, isAdmin }: Vie
   const gate = await store.acquire(tgId, { exempt: isAdmin });
   if (!gate.ok) {
     if (!('until' in gate)) return { actions: gate.reason === 'busy' ? [text(chatId, texts.busy)] : [] };
-    await store.logRequest({ tgId, question, outcome: gate.reason.endsWith('tokens') ? 'budget' : 'limited' });
+    await store.logRequest({ tgId, question, outcome: /tokens|requests/.test(gate.reason) ? 'budget' : 'limited' });
     if (gate.reason === 'global_tokens') return { actions: outOfTokens(chatId, tgId, gate.until, gate.source) };
-    const reply = { too_soon: texts.tooSoon, hour_limit: texts.hourLimit, user_tokens: texts.userTokens }[gate.reason];
+    const reply = { too_soon: texts.tooSoon, hour_limit: texts.hourLimit, user_tokens: texts.userTokens, user_requests: texts.userRequests }[gate.reason];
     return { actions: [text(chatId, reply(gate.until))] };
   }
 
@@ -250,16 +290,19 @@ export async function answerJob(jobId: string, deps: Deps): Promise<UpdateResult
     if (!r.answer) throw new Error('the agent returned an empty answer');
     await store.logRequest({
       tgId: job.tgId, question: job.question, outcome: 'answered', answer: r.answer,
-      tokensIn: r.usage.input, tokensOut: r.usage.output, ms, cacheId,
+      tokensIn: r.usage.input, tokensOut: r.usage.output, modelCalls: r.steps, ms, cacheId,
     });
-    return { actions: [await answerScreen(job.chatId, r.answer, r.citedFilms)] };
+    return { actions: [await answerScreen(job.chatId, r.answer, r.citedFilms), ...lowRequests((deps.quota ?? requestQuota)())] };
   } catch (e) {
     const ms = Date.now() - t0;
     if (e instanceof RateLimitError) {
-      const until = new Date(Date.now() + e.retryAfterSec * 1000);
-      await store.setGroqBlockedUntil(until);
+      // Groq names the moment when ONE request is free; a question can need several, so wait for three.
+      const source = e.limit === 'requests' ? 'requests' : 'groq';
+      const until = new Date(Date.now() + e.retryAfterSec * (source === 'requests' ? 3 : 1) * 1000);
+      if (source === 'requests') log('WARN', 'limits', `LIMIT REACHED: Groq requests per day are used up, questions are refused until ${until.toISOString()}`);
+      await store.setGroqBlockedUntil(until, source);
       await store.logRequest({ tgId: job.tgId, question: job.question, outcome: 'budget', ms, error: e.message });
-      return { actions: outOfTokens(job.chatId, job.tgId, until, 'groq') };
+      return { actions: outOfTokens(job.chatId, job.tgId, until, source) };
     }
     // The database may be what failed: that must not hide the original error.
     await store.logRequest({ tgId: job.tgId, question: job.question, outcome: 'error', ms, error: (e as Error).message }).catch(() => {});

@@ -84,6 +84,12 @@ export const texts = {
   tooSoon: (at: Date) => `Не так швидко 🙂 Наступне питання можна поставити ${availableAt(at)}.`,
   hourLimit: (at: Date) => `Ліміт ${botConfig.perHour} питань на годину вичерпано. Наступне питання ${availableAt(at)}.`,
   userTokens: (at: Date) => `Ваші токени на сьогодні закінчились. Агент знову буде доступний ${availableAt(at)}.`,
+  userRequests: (at: Date) => `Ваші запити до моделі на сьогодні закінчились. Агент знову буде доступний ${availableAt(at)}. Меню й «Схожі фільми» працюють.`,
+  globalRequests: (at: Date) => `Денний ліміт запитів до моделі вичерпано. Агент знову буде доступний ${availableAt(at)}. Меню й «Схожі фільми» працюють.`,
+  tooMany: 'Забагато дій за хвилину. Зачекайте трохи.',
+  manyApplications: `🟡 <b>Багато заявок на доступ</b>: понад ${botConfig.applicationsPerHour} за годину, можливо, це спам. Нові наступну годину не показую, вони чекають у /users.`,
+  requestsLow: (left: number, limit: number) => `🟡 <b>Запити до Groq закінчуються</b>: лишилось ${left} з ${limit} на добу.\nКоли закінчаться, бот відповідатиме лише з меню й кешу.`,
+  requestsOut: (until: Date) => `🔴 <b>Ліміт запитів Groq на добу вичерпано</b>\nНові питання бот прийматиме ${availableAt(until)}. Меню, «Схожі фільми» й кеш працюють.`,
   globalTokens: (at: Date) => `Токени на сьогодні закінчились. Агент знову буде доступний ${availableAt(at)}.`,
   /** For the user: which service is down, without technical details. */
   problem: (id: ProblemId) =>
@@ -106,11 +112,12 @@ export const texts = {
       '<b>Ліміти</b>',
       isAdmin ? 'Ви адмін: особисті ліміти не діють.' : `Питань лишилось на цю годину: ${left(u.hourCount, botConfig.perHour)}`,
       isAdmin ? '' : `Ваших токенів на сьогодні: ${left(u.userTokens, botConfig.userDailyTokens)}`,
+      isAdmin ? '' : `Ваших запитів до моделі на сьогодні: ${left(u.userRequests, botConfig.userDailyRequests)}`,
       `Токенів на всіх сьогодні: ${left(u.allTokens, botConfig.dailyTokens)}`,
       `\nТокени оновляться ${availableAt(u.resetsAt)}. Меню й повторні питання їх не витрачають.`,
     ].filter(Boolean).join('\n');
   },
-  stats: (s: DayStats) => {
+  stats: (s: DayStats, quota?: { left: number; limit: number }) => {
     const asked = s.answered + s.cached;
     const left = Math.max(0, botConfig.dailyTokens - s.tokens);
     return [
@@ -119,6 +126,7 @@ export const texts = {
       `Питань: ${s.requests} (відповідей агента ${s.answered}, з кешу ${s.cached}, відмов ${s.refused}, помилок ${s.errors})`,
       `Кеш: ${asked ? Math.round((100 * s.cached) / asked) : 0}% відповідей`,
       `Токени: ${s.tokens.toLocaleString('uk-UA')} з ${botConfig.dailyTokens.toLocaleString('uk-UA')} (лишилось ${left.toLocaleString('uk-UA')})`,
+      `Запити бота до моделі: ${s.modelCalls}${quota ? `; у Groq лишилось ${quota.left} з ${quota.limit} на добу` : ''}`,
     ].join('\n');
   },
   /** Every user with the commands that change their access, as tappable links. */
